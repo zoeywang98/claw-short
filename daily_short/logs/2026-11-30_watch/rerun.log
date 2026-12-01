@@ -1,0 +1,30 @@
+[session-sqlite] SQLite reclamation Worker failed pid=48535 threadId=0 isMainThread=true reclamationKind=maintenance-plan workerThreadId=5 elapsedMs=934 outcome=rejected exitCode=1 error="SQLite session reclamation database owner is no longer current" errorFrame="at SqliteReclamationWorker.assertCurrent (file:///Users/yuwang/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/session-accessor.sqlite-reclamation-worker-CLuHKRTt.mjs:157:44)"
+== MRK
+**MRK 盘中重跑** · 09:30 ET · 起因：09:30 跌破 140.116（跌破2D重心，重评）
+**MRK 综合结构：中性，区间震荡**
+**结论**：⚪ 不做空 · 11-30 收盘 140 · 2D 重心 141 · 财报 02-02 · 覆盖 7/8 · 原因：跌破 2D 但没命中规则 · ⚠ short-volume = T-1 · ❌ option-trades
+**失效位**：站回141（2D 重心）重评
+（熔断 / 板块数据沿用 2026-11-27；完整报告 logs/2026-11-30_0930/MRK.reply.json）
+
+[sqlite/transaction] slow SQLite transaction hold async=false database=/Users/yuwang/.openclaw/state/openclaw.sqlite elapsedMs=3655 isMainThread=true operation=state.startup-checkpoint.inspect-and-claim pid=16224 threadId=0 thresholdMs=1000
+[sqlite/transaction] slow SQLite transaction hold async=false elapsedMs=3645 isMainThread=false pid=16224 threadId=3 thresholdMs=1000
+[sqlite/transaction] slow SQLite coordinator lock wait async=false database=/Users/yuwang/.openclaw/state/openclaw.sqlite elapsedMs=201.22550000000047 isMainThread=true operation="promote outbound-prepared-v1 delivery platform send" pid=16224 threadId=0 thresholdMs=100
+[sqlite/transaction] slow SQLite transaction hold async=false elapsedMs=5100 isMainThread=true pid=16224 threadId=0 thresholdMs=1000
+[state/agent-db] slow OpenClaw agent database open agentId=main elapsedMs=2438 path=/Users/yuwang/.openclaw/agents/main/agent/openclaw-agent.sqlite pid=16224 threadId=0 isMainThread=true admissionMode=async phaseDurationsMs={"open":3,"validation":2393,"configuration":11,"schema":22,"registration":9} integrityGateOutcome=healthy integrityGateMs=2350 integrityWorkerCheckMs=1249 integrityWorkerLifetimeMs=2345 integrityOutsideWorkerMs=5 canonicalIndexMs=21 repairedIndexCount=0 thresholdMs=1000
+[session-sqlite] slow SQLite reclamation Worker operation pid=16224 threadId=0 isMainThread=true reclamationKind=maintenance-plan workerThreadId=5 elapsedMs=4643 outcome=resolved
+[sqlite/transaction] slow SQLite transaction hold async=false elapsedMs=2238 isMainThread=false pid=16224 threadId=5 thresholdMs=1000
+== FLEX
+**FLEX 盘中重跑** · 11:16 ET · 起因：11:15 站上 75.8181（站回开仓2D重心，规则失效）
+**FLEX 综合结构：中性，方向待确认**
+**结论**：⚪ 不做空 · 11-30 收盘 75.73 · 2D 重心 70.83 · 财报 02-03 · 覆盖 8/8 · 原因：11-13 空单满 10 天 · ⚠ short-volume = T-1
+**失效位**：跌破70.83（2D 重心）重评
+（熔断 / 板块数据沿用 2026-11-30_0930；完整报告 logs/2026-11-30_1116/FLEX.reply.json）
+
+[session-sqlite] SQLite reclamation Worker failed pid=36851 threadId=0 isMainThread=true reclamationKind=maintenance-plan workerThreadId=5 elapsedMs=601 outcome=rejected exitCode=1 error="SQLite session reclamation database owner is no longer current" errorFrame="at SqliteReclamationWorker.assertCurrent (file:///Users/yuwang/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/session-accessor.sqlite-reclamation-worker-CLuHKRTt.mjs:157:44)"
+== RVMD
+**RVMD 盘中重跑** · 15:30 ET · 起因：15:30 站上 177.347（站回开仓2D重心，规则失效）
+**RVMD 综合结构：偏多，但进入第一压力观察区**
+**结论**：✅ 持有 · 11-25 规则 3、4 · 失效 177 · 11-30 收盘 178 · 2D 重心 175 · 财报 02-24 · 覆盖 8/8 · ⚠ short-volume = T-1 · ⚠ 盘中已站回失效位，按收盘定
+**失效位**：站回177（11-25 开仓日 2D 重心）规则失效
+（熔断 / 板块数据沿用 2026-11-30_1116；完整报告 logs/2026-11-30_1530/RVMD.reply.json）
+

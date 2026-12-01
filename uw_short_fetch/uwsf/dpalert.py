@@ -1,4 +1,5 @@
-"""@ZZ in the claw-short channel when the UW site (DICloak) and the UW API disagree on dark pool price levels.
+"""@ZZ in the claw-short channel when the UW site (read through DICloak, or Zoey's Chrome when DICloak can't) and the
+UW API disagree on dark pool price levels.
 
 ZZ 2026-11-22: "如果有不一致的，@我提醒". Two callers:
 - pipeline.main after each fetch run, with every ticker's darkpool-levels source_check (layers._end_day_levels:
@@ -7,7 +8,8 @@ ZZ 2026-11-22: "如果有不一致的，@我提醒". Two callers:
 - site_capture.py (nightly save of the site's tables) for each saved session that differs from the API's.
 Rules:
 - Only real disagreements: both sources answered and the tables still differ (after the paired retries on a live
-  day). DICloak being unavailable, or the site's latest session not being the day, is not alerted (run_log only).
+  day). The site being unavailable, or its latest session not being the day, is not alerted (run_log only).
+- The message names the browser the site was read through: DICloak, or Zoey Chrome (ZZ 2026-11-30).
 - One message per run, listing every new mismatch. Each (data date, ticker, window or day, 盘中 / 盘后) is alerted
   once; the state is in .dp_source_alerts.json (last 14 days kept).
 - Best effort: a failed post is reported back to the caller and never fails the fetch; it is retried next run.
@@ -33,11 +35,22 @@ def _md(d: str) -> str:
     return d[5:].replace("-", "/")
 
 
+def _name(via: Optional[str]) -> str:
+    from .uwweb import NAMES
+    return NAMES.get(via or "dicloak", via)
+
+
+def _who(items: List[Dict[str, Any]]) -> str:
+    return " / ".join(sorted({_name(it.get("via")) for it in items}))
+
+
 def item(ticker: str, label: str, data_date: str, compare: Dict[str, Any], attempts: int = 1,
-         live: bool = False) -> Dict[str, Any]:
-    """One mismatch. label = window (1D / 2D / 3D / 1W / 1M, ending on data_date) or "day" (one past session)."""
+         live: bool = False, via: Optional[str] = "dicloak") -> Dict[str, Any]:
+    """One mismatch. label = window (1D / 2D / 3D / 1W / 1M, ending on data_date) or "day" (one past session);
+    via = the browser the site was read through (dicloak / zoey)."""
     dt, ct = compare.get("dark_total") or {}, compare.get("centroid_top8") or {}
     return {"ticker": ticker, "label": label, "date": data_date, "attempts": attempts, "live": live,
+            "via": via or "dicloak",
             "buckets_differ": compare.get("buckets_differ"), "buckets": compare.get("buckets"),
             "one_sided": compare.get("one_sided"),
             "dark_pct": (dt["dicloak"] / dt["api"] - 1) * 100 if dt.get("api") else None,
@@ -51,10 +64,11 @@ def mismatches(ticker: str, check: Optional[Dict[str, Any]], live: bool = False)
     out = []
     for lab, w in (check.get("windows") or {}).items():
         if w.get("match") is False and "compare" in w:
-            out.append(item(ticker, lab, check["date"], w["compare"], check.get("attempts") or 1, live))
+            out.append(item(ticker, lab, check["date"], w["compare"], check.get("attempts") or 1, live,
+                            via=check.get("via")))
     for d, x in sorted((check.get("days") or {}).items()):
         if x.get("match") is False and "compare" in x:
-            out.append(item(ticker, "day", d, x["compare"]))
+            out.append(item(ticker, "day", d, x["compare"], via=x.get("via")))
     return out
 
 
@@ -71,15 +85,16 @@ def _what(it: Dict[str, Any]) -> str:
 
 
 def message(items: List[Dict[str, Any]], when: str) -> str:
-    lines = [f"{NOTIFY} 暗池价位 DICloak 和 API 不一致（{when} 取数），下面这些用了 API 的数："]
+    lines = [f"{NOTIFY} 暗池价位 {_who(items)} 和 API 不一致（{when} 取数），下面这些用了 API 的数："]
     for it in items:
+        name = _name(it.get("via"))
         p = it["dark_pct"]
         pct = ("差多少不清楚" if p is None else "一样" if abs(p) < 0.005
                else f"多 {p:.2f}%" if p > 0 else f"少 {-p:.2f}%")
         kind = "像是两边取数的时间差（一边比另一边新）" if it["one_sided"] else "两边各有多有少，不像时间差"
         tries = f"成对重取 {it['attempts']} 次后，" if it["attempts"] > 1 else ""
         lines.append(f"- {it['ticker']} {_what(it)}：{tries}{it['buckets_differ']}/{it['buckets']} 档不同，"
-                     f"DICloak 暗池量比 API {pct}，重心 DICloak {_num(it['centroid_dicloak'])}、"
+                     f"{name} 暗池量比 API {pct}，重心 {name} {_num(it['centroid_dicloak'])}、"
                      f"API {_num(it['centroid_api'])}；{kind}")
     return "\n".join(lines)
 
@@ -127,11 +142,11 @@ def notify_items(items: List[Dict[str, Any]], now_ny: datetime, state_file: str 
         sender(message([it for it, _ in new], f"{now_ny:%m/%d %H:%M}"))
     except (OSError, subprocess.SubprocessError) as e:
         err = getattr(e, "stderr", None) or ""
-        return f"DICloak != API ({what}); the @ZZ alert failed: {type(e).__name__} {str(err)[-200:]}".strip()
+        return f"{_who([it for it, _ in new])} != API ({what}); the @ZZ alert failed: {type(e).__name__} {str(err)[-200:]}".strip()
     for it, key in new:
         state.setdefault(it["date"], {})[key] = f"{now_ny:%Y-%m-%d %H:%M}"
     _save(state_file, state, now_ny.date().isoformat())
-    return f"DICloak != API ({what}): alerted @ZZ in #claw-short"
+    return f"{_who([it for it, _ in new])} != API ({what}): alerted @ZZ in #claw-short"
 
 
 def notify(checks: Dict[str, Optional[Dict[str, Any]]], D: str, now_ny: datetime, state_file: str = STATE,

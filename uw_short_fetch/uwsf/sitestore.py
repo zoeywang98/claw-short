@@ -11,7 +11,9 @@ days and windows ending before the latest session have to come from what was sav
   the differences are all >= 0. Whether it equals the API's table is checked when it is used
   (layers.layer_darkpool_levels) and when it is captured (site_capture.py); both @ZZ on a mismatch.
 - Store: history/dp_levels_site/<T>.json = {date: {"rows": [[price, dark, regular], ...] (price high to low,
-  all-zero buckets dropped), "fetched_at": UTC, "how": "day_range k-(k-1)" or "day_range 0"}}.
+  all-zero buckets dropped), "fetched_at": UTC, "how": "day_range k-(k-1)" or "day_range 0", "via": the browser the
+  site was read through, "dicloak" or "zoey" (Zoey's Chrome when DICloak can't, ZZ 2026-11-30); no via = dicloak,
+  everything saved before 2026-11-30}}.
 """
 from __future__ import annotations
 
@@ -41,16 +43,23 @@ def load(ticker: str, root: str = DIR) -> Dict[str, Any]:
         return {}
 
 
+def levels_of(rec: Dict[str, Any]) -> Levels:
+    """The levels of one saved record."""
+    return {float(p): [float(dk), float(rg)] for p, dk, rg in rec["rows"]}
+
+
 def get(ticker: str, d: str, root: str = DIR) -> Optional[Levels]:
     """The saved site table for one session, or None."""
     rec = load(ticker, root).get(d)
     if not rec:
         return None
-    return {float(p): [float(dk), float(rg)] for p, dk, rg in rec["rows"]}
+    return levels_of(rec)
 
 
-def put(ticker: str, tables: Dict[str, Tuple[Levels, str, str]], root: str = DIR) -> List[str]:
-    """Save {date: (levels, fetched_at, how)}; returns the dates whose table is new or changed."""
+def put(ticker: str, tables: Dict[str, Tuple[Levels, str, str]], root: str = DIR,
+        via: Optional[str] = None) -> List[str]:
+    """Save {date: (levels, fetched_at, how)} read through browser `via`; returns the dates whose table is new or
+    changed."""
     data = load(ticker, root)
     changed = []
     for d, (lv, fetched_at, how) in tables.items():
@@ -59,6 +68,8 @@ def put(ticker: str, tables: Dict[str, Tuple[Levels, str, str]], root: str = DIR
         if not old or old.get("rows") != rows:
             changed.append(d)
         data[d] = {"rows": rows, "fetched_at": fetched_at, "how": how}
+        if via:
+            data[d]["via"] = via
     os.makedirs(root, exist_ok=True)
     tmp = _path(ticker, root) + ".tmp"
     with open(tmp, "w") as fh:

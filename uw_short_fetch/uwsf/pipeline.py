@@ -78,9 +78,10 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     ap.add_argument("--skip", default="", help="comma-separated layer names to skip (logged as FAIL)")
     ap.add_argument("--no-cache", action="store_true", help="refetch past dates instead of using cache/")
     ap.add_argument("--no-dicloak", action="store_true",
-                    help="price levels from the API only: skip the UW site check through DICloak (uwsf/uwweb.py)")
+                    help="price levels from the API only: skip the UW site check through DICloak / Zoey's Chrome "
+                         "(uwsf/uwweb.py)")
     ap.add_argument("--no-alert", action="store_true",
-                    help="don't @ZZ in #claw-short when DICloak and the API disagree (uwsf/dpalert.py)")
+                    help="don't @ZZ in #claw-short when the UW site and the API disagree (uwsf/dpalert.py)")
     ap.add_argument("--quiet", action="store_true")
     return ap.parse_args(argv)
 
@@ -371,8 +372,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     etf = run_layer("sector-etf-flows", False, fetch_etf_flows, mctx, sectors)
     flags = L.calendar_flags(D)
 
-    # ZZ 2026-11-22: the last day's dark pool price levels also come from the UW site through DICloak; used when
-    # identical to the API's (layers._end_day_levels). Not in point-in-time mode: the site has the latest session only.
+    # ZZ 2026-11-22: the last day's dark pool price levels also come from the UW site through DICloak (or Zoey's
+    # Chrome when DICloak can't, ZZ 2026-11-30); used when identical to the API's (layers._end_day_levels). Not in
+    # point-in-time mode: the site has the latest session only.
     web = None
     if not args.no_dicloak and cutoff is None and "darkpool-levels" not in skip:
         from .uwweb import UWWeb

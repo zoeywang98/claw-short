@@ -5,6 +5,8 @@
 
 只用 Python 标准库（3.9+），不需要安装任何包。
 
+> **2026-11-30 起不用 UW API token**（ZZ："do not use api token"）。`uwsf/client.py` 的 `API_DISABLED = True`：任何 API 请求都不发出去，直接报 `api_disabled`；磁盘缓存里已有的历史数据照样能读。下面说的 API 取数现在都跑不了，要改成从登录着的 UW 网站取（`uwsf/uwweb.py`，DICloak 或 Zoey 的 Chrome）。已经不用 API 的：`site_capture.py`（交易日历用网站的 SPY 一年收盘价 `/api/ticker/SPY/close-prices/1Y`，只和缓存里有的 API 数比）、`python3 -m uwsf.uwweb`。
+
 ## 用法
 
 ```bash
@@ -71,23 +73,23 @@ history/flow_iv/<T>.json      每个收完盘的交易日的 flow-IV（按 premi
 | short-volume | `/api/shorts/{t}/volume-and-ratio` | 数据在 `si` 键下 |
 | short-data | `/api/shorts/{t}/data` | 取最新时间戳，另附每日序列 |
 
-### 暗池价位的第二来源：DICloak 里的 UW 网站（ZZ 2026-11-22）
+### 暗池价位的第二来源：UW 网站，经 DICloak，DICloak 不行时经 Zoey 的 Chrome（ZZ 2026-11-22 / 11-30）
 
 ZZ："同时 fetch darkpool centroid from dicloak and uw api，比较是否一致，如果一致，优先返回 dicloak 的数据"；同一天又问"2D / 1W / 1M 的也可以用网页吗"。
 
 - 网站上有两个接口：
   - large-trades 页的 Price Group：`https://phx.unusualwhales.com/api/flow/levels/{t}/volume-price-group`，只有最近一个交易日（带 date 也没用）。`stock_price_vol` 和 API 的 price-levels 是同一套格子、同一个数（2026-11-20 比了 10 只，逐档相同）
   - 个股 Dark Pool 页（`/stock/{t}/darkpool`）：`/api/flow/dark/price_levels/{t}?day_range=N`，最近 N+1 个交易日的合计：0 = 1D，1 = 2D，2 = 3D，4 = 1W，20 = 1M。和 API 每天的表加起来逐档相同（2026-11-22 比了 6 只）。永远截到最近一个交易日，指定日期无效
-- 所以只有截到网站最近一天的窗口能取两份。取到窗口最后一天 D 时，网站的 5 个请求（1D 用 Price Group，2D / 3D / 1W / 1M 用 Dark Pool 页）由 DICloak 里登录着的 unusualwhales.com 标签页一起发出（`uwsf/uwweb.py`，走 `workspace-claw-general/dicloak_common/dicloak_browser.py`，凭据不出浏览器，页面显示不变），紧接着发 API 那份 D。网站的 1D 和 API 的 D 比，其余窗口和 API 每天的表在同样几天上的合计比，逐档比暗池量和 lit 量。哪个窗口完全相同，那个窗口就用网站那份；不同就用 API 那份。D 还是当天的话（17:00 扫描、盘中重跑、盘中图），盘后成交还在进来，最多成对重取 3 次，间隔 2 秒
+- 所以只有截到网站最近一天的窗口能取两份。取到窗口最后一天 D 时，网站的 5 个请求（1D 用 Price Group，2D / 3D / 1W / 1M 用 Dark Pool 页）由一个登录着的 unusualwhales.com 标签页一起发出（`uwsf/uwweb.py`；先找 DICloak，走 `workspace-claw-general/dicloak_common/dicloak_browser.py`，DICloak 不行时找 Zoey 的 Chrome，见下面；凭据不出浏览器，页面显示不变），紧接着发 API 那份 D。网站的 1D 和 API 的 D 比，其余窗口和 API 每天的表在同样几天上的合计比，逐档比暗池量和 lit 量。哪个窗口完全相同，那个窗口就用网站那份；不同就用 API 那份。D 还是当天的话（17:00 扫描、盘中重跑、盘中图），盘后成交还在进来，最多成对重取 3 次，间隔 2 秒
 - D 以前的每一天，用本地存下来的网站数（ZZ 2026-11-22："这个你只要每天跑，保存在本地，就可以了吧，不用依赖api"）：
   - 网站的窗口两两相减就是单日：day_range k 减 day_range k-1 = 往前第 k 个交易日（整数，精确）。`site_capture.py` 一次取 day_range 0..K，拆成 K+1 个单日，存进 `history/dp_levels_site/<T>.json`（`uwsf/sitestore.py`）。只在网站最新一天的盘后交易结束（20:00 ET）以后取，这样每个请求看到的是同一份成交；差值有负数的那天不存
   - 每个工作日 20:30 ET 跑一次（`daily_short/site_capture.sh`，定时任务"claw-short 暗池网站存档"，`--backfill 5` 重存最近 6 天，漏一晚会自己补上）。2026-11-22 回填了 25 只（名单 23 只 + dpzone 的 GOOGL、V）10/22–11/20 共 22 个交易日，550 天全部和 API 逐档相同
-  - 存的每一天在存的时候和 API 那天的表比一次，取数（darkpool-levels 层）时再比一次：相同就用存的网站数（`per_day[d].source = dicloak`），不同就用 API 的并 @ZZ。run_log 那一行末尾的 `site_days=21/21` 是 D 以前用了网站数的天数。所以"前一天的 2D 重心"（`close_vs_2D.prev_session`）和 1M / 1W 里更早的天现在也是网站的数；`--asof` 时间点模式同样用存的数（窗口截到前一天，正好都存过）
-  - 窗口的 `source`：用了网站自己的窗口表，或者窗口里每一天都是网站数，记 dicloak；否则记 api
-- 网站那几份存在 `raw/darkpool_levels_dicloak_<D>.json`。用了哪份记在 snapshot 的 `darkpool-levels.data.source_check`、`windows[w].source` 和 `per_day[D].source`。run_log 那一行末尾是 `src=<D>:dicloak(=api:1D/2D/3D/1W/1M)`（全部一致），或者 `src=<D>:dicloak(...)+api(...)`、`src=<D>:api`，后两种另起 note 说原因：DICloak 不可用、网站最新一天不是 D，或者两份不一致（几档不同、暗池量差多少、两边重心）。brief 不带这些字段，给模型的输入不变
-- 不一致时（两边都有数，成对重取后还是不同）在 #claw-short @ZZ（ZZ 2026-11-22："如果有不一致的，@我提醒"，`uwsf/dpalert.py`）。每次取数最多发一条，列出每只票哪个窗口、几档不同、暗池量差多少、两边重心、像不像时间差。同一只票同一天盘中、盘后各最多提醒一次，记在 `.dp_source_alerts.json`。DICloak 不可用、网站最新一天不是 D 这两种不提醒，只记在 run_log。`--no-alert` 关掉提醒；发帖失败只记在 run_log 开头的 note 里，不影响取数
-- 需要 DICloak 里那个 UW 的 profile 开着、已登录，并且那个窗口打开了 View > Developer > Allow JavaScript from Apple Events。任何 unusualwhales.com 页面都能用（登录信息在 localStorage 里），有就直接用，先用轻的页面，large-trades 这种实时页面排在最后。一个都没有时，在 `.uwweb_state.json` 记住的 profile 里后台开一个 `robots.txt`（同一个网站下的纯文本页，几乎不占内存），取完就关；进程退出时也会关（ZZ 2026-11-24："large-trades 这种吃内存的你fetch好就关了，不要一直开着占用内存"）。人自己开的页面不关。11-24 实测：robots.txt 页取的 NVDA 1D / 2D 和 dashboard 页逐字节相同，开页 + 取数 4 秒。任何一步不行都只用 API，不影响别的层
-- `--asof` 时间点模式不取网站（网站只有最新一天）；`--no-dicloak` 关掉这一步。单独看网站某只票当天的数：`python3 -m uwsf.uwweb NVDA`
+  - 存的每一天在存的时候和 API 那天的表比一次，取数（darkpool-levels 层）时再比一次：相同就用存的网站数（`per_day[d].source = dicloak` 或 `zoey`，看当晚是经哪个浏览器存的；记录里的 `via`，没有 via 的是 11-30 以前存的，都是 DICloak），不同就用 API 的并 @ZZ。run_log 那一行末尾的 `site_days=21/21` 是 D 以前用了网站数的天数。所以"前一天的 2D 重心"（`close_vs_2D.prev_session`）和 1M / 1W 里更早的天现在也是网站的数；`--asof` 时间点模式同样用存的数（窗口截到前一天，正好都存过）
+  - 窗口的 `source`：用了网站自己的窗口表，或者窗口里每一天都是网站数，记读网站用的浏览器（dicloak / zoey，两种都有记 dicloak+zoey）；否则记 api
+- 网站那几份存在 `raw/darkpool_levels_dicloak_<D>.json`（经 Zoey 时是 `darkpool_levels_zoey_<D>.json`）。用了哪份记在 snapshot 的 `darkpool-levels.data.source_check`、`windows[w].source` 和 `per_day[D].source`。run_log 那一行末尾是 `src=<D>:dicloak(=api:1D/2D/3D/1W/1M)`（全部一致；经 Zoey 时是 `src=<D>:zoey(...)`），或者 `src=<D>:dicloak(...)+api(...)`、`src=<D>:api`，后两种另起 note 说原因：网站不可用（两个浏览器各自为什么不行）、网站最新一天不是 D，或者两份不一致（几档不同、暗池量差多少、两边重心）。brief 不带这些字段，给模型的输入不变
+- 不一致时（两边都有数，成对重取后还是不同）在 #claw-short @ZZ（ZZ 2026-11-22："如果有不一致的，@我提醒"，`uwsf/dpalert.py`）。每次取数最多发一条，列出每只票哪个窗口、几档不同、暗池量差多少、两边重心、像不像时间差；经 Zoey 时把 DICloak 写成 Zoey Chrome。同一只票同一天盘中、盘后各最多提醒一次，记在 `.dp_source_alerts.json`。网站不可用、网站最新一天不是 D 这两种不提醒，只记在 run_log。`--no-alert` 关掉提醒；发帖失败只记在 run_log 开头的 note 里，不影响取数
+- 浏览器按顺序找（ZZ 2026-11-30："If dicloak没有开着，就去zoey chrome profile fetch uw"）：先 DICloak 里那个 UW 的 profile（开着、已登录，并且那个窗口打开了 View > Developer > Allow JavaScript from Apple Events）；DICloak 没开、没有 UW 标签页又开不了、UW 退出了登录、JS 被挡或者不应答，就用 Google Chrome 里 Zoey 那个 profile（目录 Profile 1；Chrome 的 Allow JavaScript from Apple Events 为 Nightwatch 任务已经开着；走 `workspace-claw-general/nightwatch/chrome_tabs.py`，Zoey 的窗口靠它的会话文件认，别的 profile 的标签页不碰）。Chrome 没开、或者 Zoey 没有窗口时，自己用 Zoey 的 profile 打开 `robots.txt`（`open -g -n -a "Google Chrome" --args --profile-directory=Profile 1`，Chrome 没开就顺便启动；Zoey 已有窗口时 Chrome 只是在那个窗口里加一个标签页），取完把这个标签页关掉，原来在最前面的程序切回去（ZZ 2026-12-01 在 #key-k：「你自己打开不行吗：Chrome 要开着 Zoey 的窗口」→「加」，claw-general 加进来的，同 `workspace-claw-general/uw_web/uwsite.py`；12-01 实测：取完窗口、标签页和原来一样，Discord 一直在最前面；测试 `ZoeyChrome` 里开窗口一律是假的，不会真的启动 Chrome）。11-30 实测：DICloak 没开，NVDA 当天经 Zoey 的 dashboard 页 1.2 秒取到。任何 unusualwhales.com 页面都能用（登录信息在 localStorage 里），有就直接用，先用轻的页面，large-trades 这种实时页面排在最后。一个都没有时，后台开一个 `robots.txt`（DICloak：`.uwweb_state.json` 记住的 profile；Chrome：Zoey 最前面那个窗口的末尾，原来显示的标签页不变）（同一个网站下的纯文本页，几乎不占内存），取完就关；进程退出时也会关（ZZ 2026-11-24："large-trades 这种吃内存的你fetch好就关了，不要一直开着占用内存"）。人自己开的页面不关。11-24 实测：robots.txt 页取的 NVDA 1D / 2D 和 dashboard 页逐字节相同，开页 + 取数 4 秒。两个浏览器都不行就只用 API，note 里写两边各自的原因，不影响别的层
+- `--asof` 时间点模式不取网站（网站只有最新一天）；`--no-dicloak` 关掉这一步。单独看网站某只票当天的数：`python3 -m uwsf.uwweb NVDA`（只用某一个浏览器：`python3 -m uwsf.uwweb NVDA zoey`）
 
 ## 补充数据
 

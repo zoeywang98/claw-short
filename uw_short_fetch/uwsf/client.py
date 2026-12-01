@@ -2,6 +2,9 @@
 
 Standard library only (Python 3.9+). The API token is never written to logs,
 raw envelopes or cache files.
+
+ZZ 2026-11-30: "do not use api token". API_DISABLED stops every request to the API: the token is never sent and a
+request raises UWError(code "api_disabled"). Answers already in the disk cache (past days) are still returned.
 """
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 BASE_URL = "https://api.unusualwhales.com"
+API_DISABLED = True   # ZZ 2026-11-30: "do not use api token"
 USAGE_HEADERS = (
     "x-uw-daily-req-count",
     "x-uw-token-req-limit",
@@ -122,6 +126,8 @@ class UWClient:
             self._last_start = time.monotonic()
 
     def _fetch(self, url: str) -> Response:
+        if API_DISABLED:
+            raise UWError(None, url, "api_disabled", message='the UW API token is not used (ZZ 2026-11-30: "do not use api token")')
         req = urllib.request.Request(url, headers={
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/json",

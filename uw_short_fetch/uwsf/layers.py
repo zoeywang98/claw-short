@@ -301,7 +301,7 @@ class Ctx:
                  out_dir: str, cache_dir: str, today_ny: str, cutoff: Optional[datetime] = None, web: Any = None,
                  store: Optional[str] = None):
         self.client, self.T, self.D, self.cal, self.cfg = client, ticker, D, cal, cfg
-        self.web = web   # uwweb.UWWeb (the UW site through DICloak) or None: second source for the latest windows
+        self.web = web   # uwweb.UWWeb (the UW site through DICloak / Zoey's Chrome) or None: second source for the latest windows
         self.store = store   # sitestore root (saved site tables per session) or None: second source for earlier days
         self.raw_dir = os.path.join(out_dir, ticker, "raw")
         self.cache_dir = os.path.join(cache_dir, ticker)
@@ -413,7 +413,7 @@ def level_stats(levels: Dict[float, List[float]], top_n: int = 8) -> Dict[str, A
     }
 
 
-WEB_TRIES = 3            # paired DICloak + API fetches of a live day until they agree
+WEB_TRIES = 3            # paired site + API fetches of a live day until they agree
 WEB_RETRY_SLEEP = 2.0
 
 
@@ -444,6 +444,12 @@ def compare_levels(api: Dict[float, List[float]], web: Dict[float, List[float]])
 WINDOWS = (("1D", 1), ("2D", 2), ("3D", 3), ("1W", 5), ("1M", 21))
 
 
+def _site_name(via: Optional[str]) -> str:
+    """Display name of the browser the UW site was read through ("dicloak" when not recorded: all before 2026-11-30)."""
+    from .uwweb import NAMES
+    return NAMES.get(via or "dicloak", via)
+
+
 def _sum_tables(tables: List[Dict[float, List[float]]]) -> Dict[float, List[float]]:
     agg: Dict[float, List[float]] = {}
     for lv in tables:
@@ -456,8 +462,9 @@ def _sum_tables(tables: List[Dict[float, List[float]]]) -> Dict[float, List[floa
 
 def _end_day_levels(ctx: Ctx, days: List[str], by_day: Dict[str, Dict[float, List[float]]]
                     ) -> Tuple[Any, Dict[float, List[float]], Dict[str, Any], Dict[str, Dict[float, List[float]]]]:
-    """The last day's price levels from the UW API, and every window ending on it from the UW site through DICloak
-    (ZZ 2026-11-22; 2D / 1W / 1M too, ZZ 2026-11-22 19:10): the site's requests (1D = large-trades Price Group,
+    """The last day's price levels from the UW API, and every window ending on it from the UW site through DICloak,
+    or Zoey's Chrome when DICloak can't (ZZ 2026-11-22; 2D / 1W / 1M too, ZZ 2026-11-22 19:10; Zoey ZZ 2026-11-30;
+    check["via"] says which browser): the site's requests (1D = large-trades Price Group,
     2D / 3D / 1W / 1M = the stock Dark Pool page's day_range = sessions - 1) are fired together, then the API's day,
     and each site table is compared bucket by bucket with the API's day or with the API's daily tables summed over the
     same sessions. Identical -> the site's table for that window; otherwise the API's. A live day is retried up to
@@ -488,10 +495,12 @@ def _end_day_levels(ctx: Ctx, days: List[str], by_day: Dict[str, Dict[float, Lis
         if got is None:
             check.update({"dicloak": f"unavailable: {err}", "windows": {}})
             return body, api, check, {}
+        via = next(iter(got.values())).get("via") or "dicloak"
         os.makedirs(ctx.raw_dir, exist_ok=True)
-        with open(os.path.join(ctx.raw_dir, f"darkpool_levels_dicloak_{d}.json"), "w") as fh:
-            json.dump({"source": "UW site via DICloak", "windows": got}, fh)
+        with open(os.path.join(ctx.raw_dir, f"darkpool_levels_{via}_{d}.json"), "w") as fh:
+            json.dump({"source": f"UW site via {_site_name(via)}", "windows": got}, fh)
         check["dicloak"], check["dicloak_fetched_at"] = "ok", next(iter(got.values()))["fetched_at"]
+        check["via"] = via
         site, win = {}, {}
         for lab, n in WINDOWS:
             r = got.get(lab) or {"error": "no answer"}
@@ -513,7 +522,7 @@ def _end_day_levels(ctx: Ctx, days: List[str], by_day: Dict[str, Dict[float, Lis
             time.sleep(WEB_RETRY_SLEEP)
     win = check["windows"]
     good = [lab for lab, _ in WINDOWS if (win.get(lab) or {}).get("match")]
-    check["used"] = "dicloak" if len(good) == len(WINDOWS) else ("api" if not good else "mixed")
+    check["used"] = (check.get("via") or "dicloak") if len(good) == len(WINDOWS) else ("api" if not good else "mixed")
     check["match"] = True if len(good) == len(WINDOWS) else (
         False if any(w.get("match") is False for w in win.values()) else None)
     matched = {lab: site[lab] for lab in good}
@@ -525,38 +534,40 @@ def _end_day_levels(ctx: Ctx, days: List[str], by_day: Dict[str, Dict[float, Lis
 
 def _pct(c: Dict[str, Any]) -> str:
     dt = c.get("dark_total") or {}
-    return f"{(dt['dicloak'] / dt['api'] - 1) * 100:+.3f}%" if dt.get("api") else "n/a"
+    return f"{(dt['dicloak'] / dt['api'] - 1) * 100:+.3f}%" if dt.get("api") else "n/a"   # "dicloak" = the site side
 
 
 def _check_extra(check: Optional[Dict[str, Any]]) -> Tuple[str, List[str]]:
-    """run_log text for the DICloak / API comparison (no spaces in the src= tag: daily_short/run.sh greps it)."""
+    """run_log text for the site / API comparison (no spaces in the src= tag: daily_short/run.sh greps it)."""
     if not check:
         return "", []
     d, win = check["date"], check.get("windows") or {}
     if not win:
         if check.get("attempts", 0) == 0:   # no live site request was made (point-in-time / --no-dicloak)
             return "", []
-        return f"src={d}:api", [f"{d} price levels from the API only: DICloak {check['dicloak']}"]
+        return f"src={d}:api", [f"{d} price levels from the API only: UW site {check['dicloak']}"]
+    via = check.get("via") or "dicloak"
+    name = _site_name(via)
     good = [lab for lab, _ in WINDOWS if (win.get(lab) or {}).get("match")]
     bad = [lab for lab, _ in WINDOWS if lab not in good]
     tries = f",try{check['attempts']}" if check["attempts"] > 1 else ""
     if not bad:
-        return f"src={d}:dicloak(=api:{'/'.join(good)}{tries})", []
+        return f"src={d}:{via}(=api:{'/'.join(good)}{tries})", []
     notes = []
     for lab in bad:
         x = win.get(lab) or {}
         if x.get("match") is None and "compare" not in x:
-            notes.append(f"{d} {lab}: DICloak {x.get('dicloak')}: used the API")
+            notes.append(f"{d} {lab}: {name} {x.get('dicloak')}: used the API")
             continue
         c = x["compare"]
         dt = c.get("dark_total") or {}
         pct = (dt["dicloak"] / dt["api"] - 1) * 100 if dt.get("api") else float("nan")
         why = "one side newer" if c.get("one_sided") else "mixed"
         ct = c.get("centroid_top8") or {}
-        notes.append(f"{d} {lab}: DICloak != API after {check['attempts']} paired fetches ({c['buckets_differ']}/"
-                     f"{c['buckets']} buckets differ, {why}; dark DICloak vs API {pct:+.3f}%, centroid_top8 "
+        notes.append(f"{d} {lab}: {name} != API after {check['attempts']} paired fetches ({c['buckets_differ']}/"
+                     f"{c['buckets']} buckets differ, {why}; dark {name} vs API {pct:+.3f}%, centroid_top8 "
                      f"{ct.get('dicloak')} vs {ct.get('api')}): used the API")
-    tag = f"src={d}:api" if not good else f"src={d}:dicloak({'/'.join(good)})+api({'/'.join(bad)}{tries})"
+    tag = f"src={d}:api" if not good else f"src={d}:{via}({'/'.join(good)})+api({'/'.join(bad)}{tries})"
     return tag, notes
 
 
@@ -569,24 +580,28 @@ def layer_darkpool_levels(ctx: Ctx) -> LayerResult:
     check, site_windows = None, {}
     use_site = ctx.web is not None and not ctx.pit and days and days[-1] == end
     day_checks: Dict[str, Any] = {}   # earlier days: saved site table vs the API's (ZZ 2026-11-22 "保存在本地")
-    src_of: Dict[str, str] = {}
+    src_of: Dict[str, str] = {}   # api, or the browser the site's table was read through (dicloak / zoey)
+    saved_all: Dict[str, Any] = {}
+    if ctx.store:
+        from .sitestore import load as load_saved
+        saved_all = load_saved(ctx.T, ctx.store)
     for d in days:
         if d == end and use_site:   # the last day comes with the site's windows, after every earlier day is in
             body, lv, check, site_windows = _end_day_levels(ctx, days, by_day)
-            src_of[d] = "dicloak" if "1D" in site_windows else "api"
+            src_of[d] = (check.get("via") or "dicloak") if "1D" in site_windows else "api"
         else:
             body = ctx.get(f"darkpool_levels_{d}", f"/api/darkpool/{ctx.T}/price-levels", {"date": d}, cache_date=d)
             lv = _levels(rows_of(body))
             src_of[d] = "api"
-            saved = None
-            if ctx.store:
-                from .sitestore import get as saved_table
-                saved = saved_table(ctx.T, d, ctx.store)
-            if saved is not None:
+            rec = saved_all.get(d)
+            if rec:
+                from .sitestore import levels_of
+                saved = levels_of(rec)
                 c = compare_levels(lv, saved)
-                day_checks[d] = {"match": c["match"] and bool(saved), "compare": c}
+                via = rec.get("via") or "dicloak"
+                day_checks[d] = {"match": c["match"] and bool(saved), "compare": c, "via": via}
                 if day_checks[d]["match"]:
-                    lv, src_of[d] = saved, "dicloak"
+                    lv, src_of[d] = saved, via
         if not lv:
             missing.append(d)
             continue
@@ -605,9 +620,14 @@ def layer_darkpool_levels(ctx: Ctx) -> LayerResult:
     windows = {}
     for label, n in WINDOWS:
         wd = days[-n:]
-        # dicloak = the site's own window table (equal to this sum), or every day in it from the site
+        # the site's own window table (equal to this sum), or every day in it from the site: the browser(s) it came
+        # through (dicloak / zoey / dicloak+zoey); otherwise api
         agg = site_windows[label] if label in site_windows else _sum_tables([by_day.get(d, {}) for d in wd])
-        src = "dicloak" if (label in site_windows or all(src_of.get(d) == "dicloak" for d in wd)) else "api"
+        if label in site_windows:
+            src = check.get("via") or "dicloak"
+        else:
+            vias = {src_of.get(d, "api") for d in wd}
+            src = "api" if "api" in vias else "+".join(sorted(vias))
         windows[label] = {"from": wd[0], "to": wd[-1], "days": len(wd),
                           "days_present": sum(1 for d in wd if d in by_day), "source": src, **level_stats(agg)}
     if day_checks:
@@ -628,12 +648,12 @@ def layer_darkpool_levels(ctx: Ctx) -> LayerResult:
     notes += src_notes
     past = [d for d in days if d != end]
     if ctx.store:
-        src_extra += (" " if src_extra else "") + f"site_days={sum(1 for d in past if src_of.get(d) == 'dicloak')}/{len(past)}"
+        src_extra += (" " if src_extra else "") + f"site_days={sum(1 for d in past if src_of.get(d, 'api') != 'api')}/{len(past)}"
         for d, x in sorted(day_checks.items()):
             if not x["match"]:
-                c = x["compare"]
-                notes.append(f"{d} single day: saved DICloak table != API ({c['buckets_differ']}/{c['buckets']} buckets "
-                             f"differ, dark DICloak vs API {_pct(c)}): used the API")
+                c, name = x["compare"], _site_name(x.get("via"))
+                notes.append(f"{d} single day: saved {name} table != API ({c['buckets_differ']}/{c['buckets']} buckets "
+                             f"differ, dark {name} vs API {_pct(c)}): used the API")
     extra = f"days={len(by_day)}/{len(days)}" + (f" {src_extra}" if src_extra else "")
     return LayerResult(ok=True, as_of=per_day[end]["as_of"] or end, rows=per_day[end]["n_levels"],
                        extra=extra, notes=notes, data={
@@ -646,7 +666,7 @@ def layer_darkpool_levels(ctx: Ctx) -> LayerResult:
                                "windows": "1D = window_end, 2D / 3D = last 2 / 3 sessions, 1W = last 5 sessions, 1M = last 21 sessions (bucket volumes summed)",
                                "poc": "bucket with the most dark_pool_volume in the window (dominant grey node)",
                                "snapshots": "single sessions: window_end, 5 and 21 sessions earlier",
-                               "source": "windows[w].source / per_day[d].source: api, or dicloak = the UW site's own table read through the logged-in DICloak tab (1D: large-trades Price Group; 2D / 3D / 1W / 1M: the stock Dark Pool page, day_range = sessions - 1), used only for windows ending on the site's latest session and only when it equals the API's bucket for bucket (ZZ 2026-11-22); earlier single days are always the API's; source_check = the comparison",
+                               "source": "windows[w].source / per_day[d].source: api, or the UW site's own table, named by the browser it was read through: dicloak = the logged-in DICloak tab, zoey = Zoey's Google Chrome when DICloak can't (ZZ 2026-11-30); dicloak+zoey = a window of saved days read through both. The site's tables (1D: large-trades Price Group; 2D / 3D / 1W / 1M: the stock Dark Pool page, day_range = sessions - 1) are used for windows ending on the site's latest session, and earlier single days come from the site's tables saved nightly (history/dp_levels_site), each only when it equals the API's bucket for bucket (ZZ 2026-11-22); source_check = the comparison (its dicloak field = the site's status whichever browser, via = which browser; compare keys named dicloak = the site side)",
                            },
                            "windows": windows, "snapshots": snapshots, "per_day": per_day})
 

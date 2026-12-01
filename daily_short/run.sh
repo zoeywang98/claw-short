@@ -64,7 +64,8 @@ ok=0; fail=0; FAILED=""; STARTED=$(date +%s)
 if [ $FRESH -eq 1 ]; then
   for T in ${TICKERS//,/ }; do
     python3 fetch.py --quiet --tickers "$T" --date "$DATE" --out "$RUNS/tickers/$T" > "$LOG/$T.fetch.out" 2>&1
-    # src= : the day's dark pool price levels came from the UW site via DICloak (equal to the API's) or the API (ZZ 2026-11-22)
+    # src= : the day's dark pool price levels came from the UW site (equal to the API's) via DICloak, or via Zoey's
+    # Chrome when DICloak can't (src=<D>:zoey(...), ZZ 2026-11-30), or the API (ZZ 2026-11-22)
     echo "$T fetch · $(usage_line "$RUNS/tickers/$T/$DATE/run_log.txt") · $(grep -o 'src=[^ ]*' "$RUNS/tickers/$T/$DATE/run_log.txt" 2>/dev/null | head -1)"
   done
   # Finviz short interest for the 空头闸 line (ZZ 2026-10-17); reads the logged-in DICloak Finviz window.

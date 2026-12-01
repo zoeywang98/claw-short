@@ -469,9 +469,9 @@ def site_rows(label, d=D, extra=0):
 class FakeWeb:
     """Stands in for uwweb.UWWeb. `rounds`: one {label: body | Exception-message str} per paired fetch."""
 
-    def __init__(self, rounds=None, fail=None, d=D):
+    def __init__(self, rounds=None, fail=None, d=D, via=None):
         self.rounds, self.fail, self.batches = rounds, fail, []
-        self.d = d
+        self.d, self.via = d, via   # via None: like before 2026-11-30, the results don't say (= dicloak)
 
     def start(self, paths):
         from uwsf.uwweb import WebUnavailable
@@ -487,6 +487,8 @@ class FakeWeb:
             b = rnd.get(lab, site_rows(lab, d=self.d))
             out[lab] = {"url": h["paths"][lab], "status": 200, "fetched_at": "t", "error": b if isinstance(b, str) else None,
                         "body": None if isinstance(b, str) else b}
+            if self.via:
+                out[lab]["via"] = self.via
         return out
 
 
@@ -716,6 +718,248 @@ class SiteHistory(unittest.TestCase):
         self.assertEqual(r.data["windows"]["2D"]["source"], "dicloak")
         self.assertNotIn("src=", r.extra)
         self.assertIn("site_days=", r.extra)
+
+
+class ZoeyChrome(unittest.TestCase):
+    """ZZ 2026-11-30 "If dicloak没有开着，就去zoey chrome profile fetch uw": the site through Zoey's Chrome when DICloak
+    can't, labelled by the browser it came through."""
+
+    def setUp(self):
+        from uwsf import uwweb
+        self.W = uwweb
+        self._sleep, L.WEB_RETRY_SLEEP = L.WEB_RETRY_SLEEP, 0
+        self._saved = (uwweb._db, uwweb._chrome, uwweb._chrome_profile_dir, uwweb.OPEN_TAB_POLL)
+        self._saved_launch = (uwweb._launch_zoey_window, uwweb._restore_front, uwweb.OPEN_WINDOW_WAIT)
+        uwweb.OPEN_TAB_POLL = 0
+        uwweb._chrome_profile_dir = lambda name: "Profile 1" if name == "Zoey" else None
+        self.launched = []   # no test ever starts Chrome: opening a Zoey window is faked (see launch_adds)
+        uwweb._launch_zoey_window = lambda profile_dir, url: self.launched.append((profile_dir, url))
+        uwweb._restore_front = lambda front: None
+        self.tmp = tempfile.mkdtemp()
+        self.state = os.path.join(self.tmp, "uwweb_state.json")
+
+    def tearDown(self):
+        L.WEB_RETRY_SLEEP = self._sleep
+        self.W._db, self.W._chrome, self.W._chrome_profile_dir, self.W.OPEN_TAB_POLL = self._saved
+        self.W._launch_zoey_window, self.W._restore_front, self.W.OPEN_WINDOW_WAIT = self._saved_launch
+
+    # -- fakes of dicloak_browser and nightwatch/chrome_tabs ------------------------------------------------------
+    def fake_db(self, tabs=(), logged_in=True):
+        import types
+
+        class BrowserError(Exception):
+            pass
+        db = types.SimpleNamespace(BrowserError=BrowserError, TabGone=type("TabGone", (BrowserError,), {}),
+                                   NotAuthorized=type("NotAuthorized", (BrowserError,), {}),
+                                   JavaScriptOff=type("JavaScriptOff", (BrowserError,), {}),
+                                   NotAnswering=type("NotAnswering", (BrowserError,), {}), codes=[])
+        db.browser_pids = lambda: sorted({t.pid for t in tabs})
+        db.list_tabs = lambda timeout=5: list(tabs)
+        db.profile_dir = lambda pid: f"/dicloak/{pid}"
+
+        def run_js(tab, code, timeout=30, url_prefix=""):
+            db.codes.append(code)
+            return "true" if logged_in else "false"
+        db.run_js = run_js
+        self.W._db = lambda: db
+        return db
+
+    def fake_chrome(self, tabs, zoey_windows):
+        import dataclasses
+        import types
+
+        @dataclasses.dataclass(frozen=True)
+        class Tab:
+            window_id: int
+            tab_id: int
+            url: str
+            title: str
+            active: bool
+            window_index: int
+            incognito: bool
+
+        class ChromeError(RuntimeError):
+            pass
+        ct = types.SimpleNamespace(Tab=Tab, ChromeError=ChromeError, JsDisabled=type("JsDisabled", (ChromeError,), {}),
+                                   ChromeTimeout=type("ChromeTimeout", (ChromeError,), {}),
+                                   tabs=[Tab(*t) for t in tabs], codes=[], opened=[], closed=[])
+        ct.profile_windows = lambda sessions_dir: set(zoey_windows) if str(sessions_dir).endswith(
+            "Profile 1/Sessions") else set()
+        ct.list_tabs = lambda timeout=30: list(ct.tabs)
+
+        def run_js(tab, js, timeout=60):
+            ct.codes.append(js)
+            return "true"
+
+        def open_tab(window_id, url, timeout=15):
+            ct.opened.append((window_id, url))
+            ct.tabs.append(Tab(window_id, 900, url, "", False, 1, False))
+            return 900
+        ct.run_js, ct.open_tab = run_js, open_tab
+        ct.close_tab = lambda tab, select=None, timeout=15: ct.closed.append(tab.tab_id)
+        self.W._chrome = lambda: ct
+        return ct
+
+    UW, OTHER = "https://unusualwhales.com/dashboard", "https://example.com/"
+
+    def dtab(self, url, pid=11):
+        import types
+        return types.SimpleNamespace(pid=pid, window="w", id="t", url=url, title="")
+
+    # -- the browser choice ----------------------------------------------------------------------------------------
+    def test_dicloak_closed_uses_zoeys_uw_tab(self):
+        self.fake_db()   # DICloak has no profile open
+        ct = self.fake_chrome([(2, 21, self.UW, "", True, 1, False),     # another profile's UW tab: not Zoey's
+                               (1, 11, self.OTHER, "", True, 2, False),
+                               (1, 12, self.UW, "", False, 2, False)], zoey_windows={1})
+        w = self.W.UWWeb(state_file=self.state)
+        tab = w._find_tab()
+        self.assertEqual((w.via, tab.window_id, tab.tab_id), ("zoey", 1, 12))
+        self.assertIn("location.href.indexOf", ct.codes[-1])   # the login check runs only while on the site
+        self.assertIn(self.W.OFF_SITE, ct.codes[-1])
+        self.assertEqual(ct.opened, [])
+
+    def test_dicloak_open_is_used_first(self):
+        db = self.fake_db([self.dtab(self.UW)])
+        ct = self.fake_chrome([(1, 12, self.UW, "", True, 1, False)], zoey_windows={1})
+        w = self.W.UWWeb(state_file=self.state)
+        w._find_tab()
+        self.assertEqual(w.via, "dicloak")
+        self.assertEqual(ct.codes, [])
+        self.assertTrue(db.codes)
+
+    def test_dicloak_logged_out_falls_back_to_zoey(self):
+        self.fake_db([self.dtab(self.UW)], logged_in=False)
+        self.fake_chrome([(1, 12, self.UW, "", True, 1, False)], zoey_windows={1})
+        w = self.W.UWWeb(state_file=self.state)
+        w._find_tab()
+        self.assertEqual(w.via, "zoey")
+
+    def launch_adds(self, ct, window_id, tab_id):
+        """Fake `open --profile-directory`: the robots.txt tab shows up in window `window_id`."""
+        def launch(profile_dir, url):
+            self.launched.append((profile_dir, url))
+            ct.tabs.append(ct.Tab(window_id, tab_id, url, "", False, 1, False))
+        self.W._launch_zoey_window = launch
+
+    def test_both_unavailable_says_why_for_each(self):
+        self.fake_db()
+        self.fake_chrome([(2, 21, self.UW, "", True, 1, False)], zoey_windows=set())   # Zoey has no window open
+        w = self.W.UWWeb(open_tab=False, state_file=self.state)   # not allowed to open one
+        with self.assertRaises(self.W.WebUnavailable) as e:
+            w.start({"r": "/x"})
+        self.assertEqual(str(e.exception), "DICloak: no DICloak profile is open; Zoey Chrome: no Zoey window is open in Chrome")
+        self.assertIsNone(w.via)
+        with self.assertRaises(self.W.WebUnavailable):   # fails fast afterwards
+            w.start({"r": "/x"})
+
+    def test_zoey_without_uw_tab_opens_a_light_one_and_closes_it(self):
+        self.fake_db()
+        ct = self.fake_chrome([(1, 11, self.OTHER, "", True, 1, False)], zoey_windows={1})
+        w = self.W.UWWeb(state_file=self.state)
+        tab = w._find_tab()
+        self.assertEqual(ct.opened, [(1, "https://unusualwhales.com/robots.txt")])
+        self.assertEqual((w.via, tab.tab_id), ("zoey", 900))
+        w.close()
+        w.close()
+        self.assertEqual(ct.closed, [900])   # only the tab we opened, once
+        ct2 = self.fake_chrome([(1, 11, self.OTHER, "", True, 1, False)], zoey_windows={1})
+        with self.assertRaises(self.W.WebUnavailable):
+            self.W.UWWeb(open_tab=False, state_file=self.state)._find_tab()
+        self.assertEqual(ct2.opened, [])
+
+    # -- ZZ 2026-12-01 "你自己打开不行吗" → "加": no Zoey window / Chrome not running -> open one ----------------------
+    def test_zoey_without_window_opens_one_and_closes_its_tab(self):
+        self.fake_db()
+        ct = self.fake_chrome([(2, 21, self.UW, "", True, 1, False)], zoey_windows=set())   # only another profile's window
+        self.launch_adds(ct, 5, 950)
+        w = self.W.UWWeb(state_file=self.state)
+        tab = w._find_tab()
+        self.assertEqual(self.launched, [("Profile 1", "https://unusualwhales.com/robots.txt")])
+        self.assertEqual((w.via, tab.window_id, tab.tab_id), ("zoey", 5, 950))
+        self.assertEqual(ct.opened, [])          # not a tab in someone else's window
+        w.close()
+        w.close()
+        self.assertEqual(ct.closed, [950])       # only the tab we opened, once (its window goes with it)
+
+    def test_chrome_not_running_is_started(self):
+        self.fake_db()
+        ct = self.fake_chrome([], zoey_windows=set())
+        listed = {"n": 0}
+
+        def list_tabs(timeout=30):
+            listed["n"] += 1
+            if not self.launched:
+                raise ct.ChromeError("Google Chrome is not running")
+            return list(ct.tabs)
+        ct.list_tabs = list_tabs
+        self.launch_adds(ct, 7, 970)
+        w = self.W.UWWeb(state_file=self.state)
+        tab = w._find_tab()
+        self.assertEqual((w.via, tab.tab_id, len(self.launched)), ("zoey", 970, 1))
+        ct2 = self.fake_chrome([], zoey_windows=set())
+
+        def not_running(timeout=30):
+            raise ct2.ChromeError("Google Chrome is not running")
+        ct2.list_tabs = not_running
+        self.launched.clear()
+        with self.assertRaises(self.W.WebUnavailable):   # not allowed to open: Chrome stays closed
+            self.W.UWWeb(open_tab=False, state_file=self.state)._find_tab()
+        self.assertEqual(self.launched, [])
+
+    def test_opened_window_without_the_page_gives_up(self):
+        self.fake_db()
+        self.fake_chrome([(2, 21, self.UW, "", True, 1, False)], zoey_windows=set())
+        self.W.OPEN_WINDOW_WAIT = 0   # the launch adds nothing
+        with self.assertRaises(self.W.WebUnavailable) as e:
+            self.W.UWWeb(state_file=self.state)._find_tab()
+        self.assertIn("opened a Zoey window in Chrome but its unusualwhales.com page did not show up", str(e.exception))
+        self.assertEqual(len(self.launched), 1)
+
+    # -- labels ----------------------------------------------------------------------------------------------------
+    def test_layer_labels_windows_by_browser(self):
+        ctx, _ = make_ctx(api_levels)
+        ctx.web = FakeWeb(via="zoey")
+        r = L.layer_darkpool_levels(ctx)
+        chk = r.data["source_check"]
+        self.assertEqual((chk["used"], chk["via"], chk["match"]), ("zoey", "zoey", True))
+        self.assertEqual({w["source"] for w in r.data["windows"].values()}, {"zoey"})
+        self.assertEqual(r.data["per_day"][D]["source"], "zoey")
+        self.assertIn(f"src={D}:zoey(=api:1D/2D/3D/1W/1M)", r.extra)
+        self.assertTrue(os.path.exists(os.path.join(ctx.raw_dir, f"darkpool_levels_zoey_{D}.json")))
+        ctx.web = FakeWeb([{"1W": site_rows("1W", extra=7)}], via="zoey")
+        r = L.layer_darkpool_levels(ctx)
+        self.assertIn(f"src={D}:zoey(1D/2D/3D/1M)+api(1W)", r.extra)
+        self.assertTrue(any("1W: Zoey Chrome != API" in n for n in r.notes))
+        from uwsf import dpalert
+        msg = dpalert.message(dpalert.mismatches("AAA", r.data["source_check"]), "11/30 17:01")
+        self.assertTrue(msg.startswith("<@862859550104223764> 暗池价位 Zoey Chrome 和 API 不一致（11/30 17:01 取数）"))
+        self.assertIn("Zoey Chrome 暗池量比 API", msg)
+
+    def test_saved_days_keep_their_browser(self):
+        from uwsf import dpalert
+        from uwsf import sitestore as S
+        root = os.path.join(self.tmp, "store")
+        for d in DAYS[:-1]:
+            lv = L._levels(api_levels("", {"date": d})["data"])
+            if d == "2026-09-21":
+                lv[99.0][0] += 1   # differs from the API
+            S.put("TEST", {d: (lv, "t", "day_range")}, root, via=None if d == "2026-09-22" else "zoey")
+        self.assertEqual(S.load("TEST", root)["2026-09-23"]["via"], "zoey")
+        self.assertNotIn("via", S.load("TEST", root)["2026-09-22"])
+        ctx, _ = make_ctx(api_levels, cutoff=CUT)   # windows end at 09-24: saved days only, the site not asked
+        ctx.store = root
+        r = L.layer_darkpool_levels(ctx)
+        src = {d: r.data["per_day"][d]["source"] for d in DAYS[:-1]}
+        self.assertEqual(src, {"2026-09-21": "api", "2026-09-22": "dicloak", "2026-09-23": "zoey", "2026-09-24": "zoey"})
+        self.assertEqual(r.data["windows"]["1D"]["source"], "zoey")
+        self.assertEqual(r.data["windows"]["3D"]["source"], "dicloak+zoey")
+        self.assertEqual(r.data["windows"]["1W"]["source"], "api")   # 09-21 is the API's
+        self.assertTrue(any("2026-09-21 single day: saved Zoey Chrome table != API" in n for n in r.notes))
+        items = dpalert.mismatches("TEST", r.data["source_check"])
+        self.assertEqual([(i["date"], i["via"]) for i in items], [("2026-09-21", "zoey")])
+        both = items + [dpalert.item("BBB", "day", "2026-09-21", r.data["source_check"]["days"]["2026-09-21"]["compare"])]
+        self.assertIn("暗池价位 DICloak / Zoey Chrome 和 API 不一致", dpalert.message(both, "11/30 20:31"))
 
 
 if __name__ == "__main__":
