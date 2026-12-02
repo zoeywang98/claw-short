@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Open-short state for one ticker (ZZ 2026-10-18 "加"): a ✅ 做空 from an earlier post-close scan stays held until a
-close reclaims that entry day's 2D DP centroid (SHORT_ENGINE 失效) or 10 trading days pass, as in the backtest.
+close reclaims that entry day's 2D DP centroid (SHORT_ENGINE 失效) or MAX_DAYS trading days pass. MAX_DAYS was 10 as in
+the 10-18 backtest; 21 since 2026-12-01 (Olivia "一般一轮大的浪调整 21个交易日", ZZ "不是叫你21天一个周期吗").
 
 Entries are read from logs/<date><suffix>/<T>.reply.json ("**结论**：✅ 做空 · 规则 …", v3 format only); the stop is
-analysis_data/<date><suffix>/<T>.json darkpool_levels.windows.2D.centroid_top8; closes come from today's brief
-(price.last_22_bars). Returns None when nothing was held going into today.
+analysis_data/<date><suffix>/<T>.json darkpool_levels.windows.2D.centroid_top8. The state is replayed day by day from
+the first v3 scan (FIRST). It used to start MAX_DAYS sessions back, and then a continuing "✅ 做空 · 持有自" inside the
+window posed as a new entry once the real entry had dropped out (11-30: DDOG shown held, VRT missed, MSFT stop 521
+instead of 505). Closes: today's brief (price.last_22_bars) on top of the bars saved in the earlier scans' briefs.
+Returns None when nothing was held going into today.
 """
 import json
 import os
@@ -12,7 +16,8 @@ import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WS = os.path.dirname(HERE)
-MAX_DAYS = 10
+MAX_DAYS = 21
+FIRST = "2026-10-16"   # first v3 scan (the 10-16 v3 rerun is the official 10-16 scan)
 ENTRY = re.compile(r"\*\*结论\*\*[:：]\s*✅ 做空 · 规则\s*([0-9、,，\s]+)")
 
 
@@ -31,17 +36,41 @@ def _entry(day, suffix, T):
             "stop": stop}
 
 
+def _scan_days(suffix, today):
+    """Post-close scan dates (logs/<YYYY-MM-DD><suffix>) from FIRST up to, not including, today."""
+    pat = re.compile(r"(\d{4}-\d{2}-\d{2})" + re.escape(suffix))
+    out = []
+    for name in os.listdir(os.path.join(HERE, "logs")):
+        m = pat.fullmatch(name)
+        if m and FIRST <= m.group(1) < today:
+            out.append(m.group(1))
+    return sorted(out)
+
+
+def _closes(T, suffix, today, brief):
+    close = {}
+    for d in _scan_days(suffix, today):
+        try:
+            bars = (json.load(open(os.path.join(WS, "analysis_data", f"{d}{suffix}", f"{T}.json"))).get("price")
+                    or {}).get("last_22_bars") or []
+        except (OSError, ValueError):
+            continue
+        close.update((b[0], b[4]) for b in bars if b and b[0] <= d)
+    close.update((b[0], b[4]) for b in ((brief.get("price") or {}).get("last_22_bars") or []) if b and b[0] <= today)
+    return close
+
+
 def holding_state(label, T, brief, suffix=""):
     """label = the run's date label (YYYY-MM-DD, YYYY-MM-DD_HHMM, ...); its first 10 chars are today."""
     today = label[:10]
-    bars = sorted((b[0], b[4]) for b in ((brief.get("price") or {}).get("last_22_bars") or []) if b and b[0] <= today)
-    days = [d for d, _ in bars]
-    close = dict(bars)
+    close = _closes(T, suffix, today, brief)
     if today not in close:
         return None
-    window = days[max(0, days.index(today) - MAX_DAYS):days.index(today)]   # earlier sessions only
+    days = sorted(close)
     active = None
-    for d in window:
+    for d in days[:days.index(today)]:   # earlier sessions only
+        if d < FIRST:
+            continue
         if active:
             held = days.index(d) - days.index(active["entry_date"])
             if close[d] > active["stop"] or held >= MAX_DAYS:

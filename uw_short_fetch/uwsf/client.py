@@ -3,8 +3,9 @@
 Standard library only (Python 3.9+). The API token is never written to logs,
 raw envelopes or cache files.
 
-ZZ 2026-11-30: "do not use api token". API_DISABLED stops every request to the API: the token is never sent and a
-request raises UWError(code "api_disabled"). Answers already in the disk cache (past days) are still returned.
+API_DISABLED stops every request to the API: the token is never sent and a request raises UWError(code
+"api_disabled"); answers already in the disk cache (past days) are still returned. It was on from 2026-11-30 19:30
+(old token 401, ZZ: "do not use api token") until ZZ put a new key in ~/.openclaw/.env (2026-12-01: "api key更新了").
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 BASE_URL = "https://api.unusualwhales.com"
-API_DISABLED = True   # ZZ 2026-11-30: "do not use api token"
+API_DISABLED = False   # True 2026-11-30 19:30 → 2026-12-01 (new key from ZZ)
 USAGE_HEADERS = (
     "x-uw-daily-req-count",
     "x-uw-token-req-limit",
@@ -46,10 +47,12 @@ class UWError(Exception):
 
 
 def load_token(env_var: str = "UW_API_TOKEN", env_file: str = "~/.openclaw/.env") -> str:
-    """Environment variable wins; otherwise read KEY=VALUE from the .env file."""
-    tok = os.environ.get(env_var, "").strip()
-    if tok:
-        return tok
+    """KEY=VALUE from the .env file wins; the environment variable is the fallback.
+
+    The gateway copies ~/.openclaw/.env into its environment when it starts, so in every job it spawns the variable
+    is the key from the last gateway start. Reading the file first picks up a replaced key at once (2026-12-01: the
+    variable still held the revoked key, the file had ZZ's new one).
+    """
     path = os.path.expanduser(env_file)
     if os.path.exists(path):
         pat = re.compile(r"^\s*(?:export\s+)?" + re.escape(env_var) + r"\s*=\s*(.*?)\s*$")
@@ -57,7 +60,12 @@ def load_token(env_var: str = "UW_API_TOKEN", env_file: str = "~/.openclaw/.env"
             for line in fh:
                 m = pat.match(line)
                 if m:
-                    return m.group(1).strip().strip('"').strip("'")
+                    tok = m.group(1).strip().strip('"').strip("'")
+                    if tok:
+                        return tok
+    tok = os.environ.get(env_var, "").strip()
+    if tok:
+        return tok
     raise SystemExit(f"UW token not found: set ${env_var} or add {env_var}=... to {env_file}")
 
 

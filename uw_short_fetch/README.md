@@ -5,7 +5,7 @@
 
 只用 Python 标准库（3.9+），不需要安装任何包。
 
-> **2026-11-30 起不用 UW API token**（ZZ："do not use api token"）。`uwsf/client.py` 的 `API_DISABLED = True`：任何 API 请求都不发出去，直接报 `api_disabled`；磁盘缓存里已有的历史数据照样能读。下面说的 API 取数现在都跑不了，要改成从登录着的 UW 网站取（`uwsf/uwweb.py`，DICloak 或 Zoey 的 Chrome）。已经不用 API 的：`site_capture.py`（交易日历用网站的 SPY 一年收盘价 `/api/ticker/SPY/close-prices/1Y`，只和缓存里有的 API 数比）、`python3 -m uwsf.uwweb`。
+> **API 开关和 key**：`uwsf/client.py` 的 `API_DISABLED` 设成 True 时，任何 API 请求都不发出去，直接报 `api_disabled`，磁盘缓存里已有的历史数据照样能读。11-30 19:30 旧 token 失效后开过（ZZ："do not use api token"），12-01 ZZ 换了新 key 以后关掉了，现在是 False。`load_token()` 先读 `~/.openclaw/.env`，再读环境变量 `UW_API_TOKEN`：gateway 启动时会把 .env 抄进环境变量，换 key 以后不重启 gateway，环境变量里还是旧 key。不用 API 的：`site_capture.py`（交易日历用网站的 SPY 一年收盘价 `/api/ticker/SPY/close-prices/1Y`）、`python3 -m uwsf.uwweb`。
 
 ## 用法
 
