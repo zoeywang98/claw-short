@@ -2,15 +2,14 @@
 
 确认数据里有：
 - `last_night_reply`：昨晚收盘扫描对这只票的完整分析
-- `last_night_structure`：昨晚的结构位（gex_levels）、flow 汇总（option_trades）、价格和 DP 重心（darkpool_windows 的 centroid_top8）
+- `last_night_structure`：昨晚的结构位（menthorq：MenthorQ 的 HVL / Call Resistance / Put Support 和 net GEX）、flow 汇总（option_trades，只含方向可读的成交）、方向未确认的大单（unconfirmed）、价格和 DP 重心（darkpool_windows 的 centroid_top8）
 - `next_day_oi`：今早公布的次日 OI（curr_oi 是今天，last_oi 是昨天；prev_ask_volume / prev_bid_volume / prev_multi_leg_volume 是昨天那笔成交的方向和结构）
 - `premarket`：今天盘前的价格与成交
 - `borrow`：最新借券费率 / 可借量
-- `greek_exposure_today`：今天按开盘 OI 算的 dealer gamma（可能缺失）
 
 纪律：
 - 档位只按 SHORT_ENGINE.md 的 4 条规则定（ZZ 2026-10-18 只保留这 4 条），规则按昨晚收盘判。
-- 昨晚命中哪几条原样沿用。今早只重判规则 2：用 greek_exposure_today 的 net_gamma，缺失就沿用昨晚。
+- 昨晚命中哪几条原样沿用，今早不重判（规则 2 也不重判）：GEX 只用 MenthorQ（ZZ 2026-12-03），它早上 08:00 才出今天的第一份数，06:50 只有昨晚那份。
 - 昨晚结论里的" · 浅"按收盘判，照抄，不重判；昨晚有浅就写浅。
 - 昨晚是"✅ 持有"或"✅ 做空 · 持有自"的，结论行写"✅ 持有中"，失效位照抄昨晚的；持有只按收盘结束，盘前价站回失效位只提示。
 - 昨晚的报告是旧格式、没写"规则 n"时，用 last_night_structure 和 last_night_reply 里的数，按 4 条规则重判一次（SI / SVR / DTC / IV 从昨晚报告里取）。
@@ -20,15 +19,15 @@
 
 ## 输出格式（和收盘扫描同一套标题和说法，ZZ 2026-10-17）
 
-段落标题、顺序和句式跟收盘扫描（daily_short/INSTRUCTIONS.md）一样，只写今早有新数据的段落：价格结构（盘前价）、Options Flow（次日 OI）、Dealer Positioning（今天的 gamma）、空头闸（借券）。Dark Pool、Delta Exposure、IV 今早没有新数据，不写。
+段落标题、顺序和句式跟收盘扫描（daily_short/INSTRUCTIONS.md）一样，只写今早有新数据的段落：价格结构（盘前价）、Options Flow（次日 OI）、空头闸（借券）。Dark Pool、Dealer Positioning、Delta Exposure、IV 今早没有新数据，不写（MenthorQ 08:00 才更新）。
 
 下面的 ``` 只是用来框出格式，输出时不要加代码块（只有最后的 watch 块用代码块）。<…> 换成数据，[A|B] 从给定说法里选一个。每个 bullet 只写一句，不加第二句、不加解释。
 
-数字格式：日期 MM-DD；100 以上的价位取整数；百分比保留 1 位小数；负号用"−"；Net GEX 写整数加千分位；股数 / 张数 ≥1 万写"万"，不到 1 万写整数加千分位（1,026）。
+数字格式：日期 MM-DD；100 以上的价位取整数；百分比保留 1 位小数；负号用"−"；股数 / 张数 ≥1 万写"万"，不到 1 万写整数加千分位（1,026）。
 
 ```
 **<T> 盘前 · 综合结构：<偏空|偏多|中性>，<阶段>**
-**结论**：<scan_date 的 MM-DD> 收盘 [✅ 新开空 · 规则 <n>[ · 浅]|✅ 持有中 · <MM-DD> 开仓[ · 规则 <n> 又命中[ · 浅]] · 失效 <stop>|⚪ 不做空][ · 今早规则 2 [不再成立|成立]（今天 Net GEX 为[正|负]）[ → <新档位>]] · 盘前 <价格>（<相对昨收 ±x%>，盘前量 <n> 万股[，量小]）[仍在 2D 重心 <c2D> 下方|已站回 2D 重心 <c2D>]
+**结论**：<scan_date 的 MM-DD> 收盘 [✅ 新开空 · 规则 <n>[ · 浅]|✅ 持有中 · <MM-DD> 开仓[ · 规则 <n> 又命中[ · 浅]] · 失效 <stop>|⚪ 不做空] · 盘前 <价格>（<相对昨收 ±x%>，盘前量 <n> 万股[，量小]）[仍在 2D 重心 <c2D> 下方|已站回 2D 重心 <c2D>]
 
 价格结构
 - 盘前<价格>[低于|高于|位于]昨晚的<a–b> DP成本区[内]
@@ -36,9 +35,7 @@
 
 Options Flow
 - 次日 OI：<昨天的主要 flow 合约的 OI 变化 + 昨天的 ask/bid> → [put 买开|call 写开|call 买开|put 写开|平仓|看不出]
-
-Dealer Positioning
-- Net GEX为[负|正][，但接近零]（今日开盘 <值>；昨晚 <值>）
+- 方向未确认大单：<到期> <strike><C|P> OI <±n>（昨天 <m> 张），是[开仓|平仓|一开一平|看不出]；只说明开平，不说明方向
 
 空头闸
 - UW：借券费 <f>%（昨晚 <f0>%）· 可借 <n> 万股
@@ -53,11 +50,10 @@ Dealer Positioning
   - "✅ 做空 · 规则 <n> · 持有自 <MM-DD>" → "✅ 持有中 · <MM-DD> 开仓 · 规则 <n> 又命中 · 失效 <stop>"；
   - "✅ 持有 · <MM-DD> 规则 <n> · 失效 <stop>" → "✅ 持有中 · <MM-DD> 开仓 · 失效 <stop>"；
   - "⚪ 不做空" 照写。<stop> 照抄昨晚报告"失效位"行的价位。
-  - 今早重判规则 2 以后命中的规则变了，才加" · 今早规则 2 不再成立（今天 Net GEX 为正）"或" · 今早规则 2 成立（今天 Net GEX 为负）"；档位也跟着变了（比如只靠规则 2 的 ✅ 新开空），再加" → <新档位>"。没变就不写。
   - 盘前价低于 2D 重心写"仍在 2D 重心 <c2D> 下方"，不低于写"已站回 2D 重心 <c2D>"；盘前价未明确写"盘前 未明确 · 2D 重心 <c2D>"。盘前量不到昨天全天量的 2% 时，在括号里加"量小"。
 - **DP成本区和"首先面对"的价位**：沿用昨晚报告里的价位。旧格式没有时，DP 成本区用 last_night_structure 的 1D / 2D / 1W 重心最小值–最大值，"首先面对"按收盘扫描同样的取法。
-- **次日 OI**：只写一到两个最关键的合约（昨天 premium 最大的单腿），格式"<到期> <strike><C|P> OI <+n>（昨天 ask <a> / bid <b>）"。
-- **Net GEX**：greek_exposure_today 缺失时这一段写"- 今天的 gamma 未明确"。|net| < call_gamma、put_gamma 较大者的 10% → 加"，但接近零"。
+- **次日 OI**：只写一到两个最关键的合约（昨天 premium 最大的单腿），格式"<到期> <strike><C|P> OI <+n>（昨天 ask <a> / bid <b>）"。last_night_structure.option_trades 的 ask / bid 只含方向可读的成交（basis 写了口径）。某个合约昨天的成交主要是方向未确认的大单（top_contracts 里 other_premium 大于 ask_premium + bid_premium）时，OI 增加只说明开仓，方向写"看不出"（Olivia 2026-12-02："OI Confirmation ≠ Direction Confirmation"）。
+- **方向未确认大单**（Olivia 2026-12-02 的表第一行：OI Change → Opening / Closing）：只在 last_night_structure.unconfirmed 的 largest（没有就用 top3）不是空的时候才写，否则整行删掉；写第一项那个合约。<m> = 它的 contracts；<±n> = next_day_oi 里这个合约的 oi_diff。n ≥ +0.5 × m → 开仓；n ≤ −0.5 × m → 平仓；|n| ≤ 0.25 × m → 一开一平；其它情况或 next_day_oi 里找不到这个合约 → 看不出（找不到时 OI 写"未明确"）。这一行不用"→"，不写买方卖方，不改档位。
 - **失效位**：
   - ✅ 新开空：写"站回<2D 重心>（2D 重心）规则失效；收复<1W 重心>（1W 重心）空头作废"；
   - ✅ 持有中：照抄昨晚报告的失效位；

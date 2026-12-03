@@ -23,8 +23,8 @@ PHASE_A = [
     ("darkpool-levels", True, L.layer_darkpool_levels),
     ("darkpool", True, L.layer_darkpool),
     ("option-trades", True, L.layer_option_trades),
-    ("gex-levels", True, L.layer_gex_levels),
-    ("greek-exposure", True, L.layer_greek_exposure),
+    ("gex-levels", False, L.layer_gex_levels),          # UW; not read since 2026-12-03 (MenthorQ instead)
+    ("greek-exposure", False, L.layer_greek_exposure),  # UW; not read since 2026-12-03 (MenthorQ instead)
     ("short-interest", True, L.layer_short_interest),
     ("short-volume", True, L.layer_short_volume),
     ("short-data", True, L.layer_short_data),
@@ -47,8 +47,9 @@ PHASE_A = [
     ("offlit-levels", False, L.layer_offlit_levels),
     ("flow-alerts", False, L.layer_flow_alerts),
     ("spot-gex", False, L.layer_spot_gex),
+    ("menthorq", True, L.layer_menthorq),   # GEX / DEX from MenthorQ, not UW (ZZ 2026-12-03)
 ]
-PHASE_B = ["contract-history", "rr-skew"]
+PHASE_B = ["contract-history", "rr-skew", "unconfirmed-prints"]
 SCREENER = "/api/screener/stocks"
 
 
@@ -174,9 +175,11 @@ def run_ticker(ctx: Ctx, screener: LayerResult, skip: set) -> Tuple[Dict[str, La
         for name, f in futs.items():
             res[name] = f.result()
     if "contract-history" not in skip:
-        res["contract-history"] = run_layer("contract-history", False, L.layer_contract_history, ctx, res.get("oi-change"), res.get("gex-levels"))
+        res["contract-history"] = run_layer("contract-history", False, L.layer_contract_history, ctx, res.get("oi-change"), res.get("menthorq"))
     if "rr-skew" not in skip:
         res["rr-skew"] = run_layer("rr-skew", False, L.layer_rr_skew, ctx, res.get("oi-change"))
+    if "unconfirmed-prints" not in skip:   # Olivia 2026-12-02: companion legs and IV change of the unconfirmed large prints
+        res["unconfirmed-prints"] = run_layer("unconfirmed-prints", False, L.layer_unconfirmed_prints, ctx, res.get("option-trades"), res.get("flow-alerts"))
     row = (screener.data or {}).get(ctx.T) if screener.ok else None
     res["screener"] = LayerResult(name="screener", ok=bool(row), as_of=(row or {}).get("date"), rows=1 if row else 0, data=row,
                                   reason=None if row else (screener.reason or "ticker missing from screener batch"))
@@ -217,7 +220,7 @@ def flow_iv_history(T: str, D: str, today: Optional[Dict[str, Any]], complete: b
 
 
 def group_gamma(net_gamma: Dict[str, Optional[float]]) -> List[Dict[str, Any]]:
-    """Negative-gamma count per watchlist group, from each fetched ticker's greek-exposure row (data only)."""
+    """Negative-gamma count per watchlist group, from each fetched ticker's MenthorQ net GEX (data only)."""
     out = []
     for slug, g in W.WATCHLIST.items():
         names = [t for t in g["tickers"] if t in net_gamma]  # type: ignore[union-attr]
@@ -375,13 +378,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     # ZZ 2026-11-22: the last day's dark pool price levels also come from the UW site through DICloak (or Zoey's
     # Chrome when DICloak can't, ZZ 2026-11-30); used when identical to the API's (layers._end_day_levels). Not in
     # point-in-time mode: the site has the latest session only.
+    # ZZ 2026-12-02 "用uw api啊": off while uwweb.SITE_DISABLED, the same as --no-dicloak on every run.
+    from .uwweb import SITE_DISABLED
+    no_site = args.no_dicloak or SITE_DISABLED
     web = None
-    if not args.no_dicloak and cutoff is None and "darkpool-levels" not in skip:
+    if not no_site and cutoff is None and "darkpool-levels" not in skip:
         from .uwweb import UWWeb
         web = UWWeb()
     # earlier days: the site's tables saved by site_capture.py (ZZ 2026-11-22 "每天跑，保存在本地"), checked against the API
     from .sitestore import DIR as SITE_DIR
-    store = None if args.no_dicloak else SITE_DIR
+    store = None if no_site else SITE_DIR
     dp_checks: Dict[str, Any] = {}
     all_lines: List[str] = []
     summary: Dict[str, Any] = {}
@@ -395,8 +401,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         dp_checks[T] = dl.data.get("source_check") if (dl and dl.ok and isinstance(dl.data, dict)) else None
         lines, core_ok, sup_ok, sup_n = ticker_log(T, res, derived, pit=cutoff is not None)
         all_core_ok &= core_ok == len(CORE_LAYERS)
-        ge = res.get("greek-exposure")
-        net_gamma[T] = ge.data["today"]["net_gamma"] if (ge and ge.ok) else None
+        mq = res.get("menthorq")   # MenthorQ's net GEX (ZZ 2026-12-03 "不要用uw api的"); missing = None, no UW fallback
+        net_gamma[T] = mq.data["totals"]["net_gex"] if (mq and mq.ok) else None
         ot = res.get("option-trades")
         session_done = D < today_ny or (now_ny.hour, now_ny.minute) >= (16, 15)
         derived["flow_iv"] = flow_iv_history(T, D, ot.data["aggregates"]["flow_iv"] if (ot and ot.ok) else None,

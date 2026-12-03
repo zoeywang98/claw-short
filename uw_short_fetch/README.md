@@ -7,6 +7,11 @@
 
 > **API 开关和 key**：`uwsf/client.py` 的 `API_DISABLED` 设成 True 时，任何 API 请求都不发出去，直接报 `api_disabled`，磁盘缓存里已有的历史数据照样能读。11-30 19:30 旧 token 失效后开过（ZZ："do not use api token"），12-01 ZZ 换了新 key 以后关掉了，现在是 False。`load_token()` 先读 `~/.openclaw/.env`，再读环境变量 `UW_API_TOKEN`：gateway 启动时会把 .env 抄进环境变量，换 key 以后不重启 gateway，环境变量里还是旧 key。不用 API 的：`site_capture.py`（交易日历用网站的 SPY 一年收盘价 `/api/ticker/SPY/close-prices/1Y`）、`python3 -m uwsf.uwweb`。
 
+> **GEX / DEX 用 MenthorQ，不用 UW（ZZ 2026-12-03："以后gex dex vex用menthorq取的，不要用uw api的"）**：`menthorq` 层（`uwsf/menthorq.py`，核心层，替掉了 UW 的 gex-levels 和 greek-exposure，覆盖现在是 7 项）经 DICloak 里登录着的 MenthorQ 标签页取数，用的是 `workspace-claw-general/menthorq_gex/mq_api.py`（请求由那个标签页自己发，凭据不出浏览器）。每只票一次：`/options/matrix`（spot、net / abs GEX 和 DEX 合计）、`/gamma-levels`（HVL = gamma flip、Call Resistance、Put Support、0DTE 那几个、gex_1..10）、`/options/net-gex-all-exp`（逐档 GEX / DEX，全部到期、按 OI）、`/metrics/{T}/gex-dex/eod?limit=6`（每天收盘的 net GEX / DEX）。D 的收盘快照（16:00）已经出来就用它，没出来、D 又是今天，就用 D 最新的盘中快照（每 5 分钟，08:00、09:35–15:55）；更早的日子 MenthorQ 不留逐档数据，层 FAIL。`--asof` 时间点模式也 FAIL。原始回应存 `raw/menthorq_<eod|intraday>.json`。
+> - brief 里 `template_inputs.dealer` 全部来自这一层：Net GEX 序列和合计（call / put 两边 = (abs ± net) / 2）、`gamma_flip.hvl`、`walls`（Call Resistance / Put Support）、Put / Call gamma 节点、负 DEX 密集区，算法和以前用 UW 时一样；顶层 `menthorq` 是摘要。UW 的 gex-levels / greek-exposure / greek-exposure-strike / spot-gex 还照取（附带层），brief 里已经不放，`derived.walls_crosscheck` 也去掉了。contract-history 选合约改用 MenthorQ 的两道墙；市场那一遍（`group_gamma.json`、熔断板）用 MenthorQ 的 net GEX。
+> - MenthorQ 没拉到（DICloak 没开、没登录、快照不是 D）：层 FAIL，dealer 里 `missing` 写原因，报告 Dealer / Delta 两段写"MenthorQ 没拉到"，规则 1、2 按不成立处理，不拿 UW 的数代替。
+> - 单位是美元。DEX = OI × delta × 100 × spot，call 正、put 负（持有人口径，和 UW 一样）。MenthorQ 的 VEX 是 vega exposure（不是 vanna），只有 SPX 这类有分参与者数据的票才有，个股是空的，扫描不读 VEX。
+
 ## 用法
 
 ```bash
@@ -66,7 +71,7 @@ history/flow_iv/<T>.json      每个收完盘的交易日的 flow-IV（按 premi
 |---|---|---|
 | darkpool-levels | `/api/darkpool/{t}/price-levels?date=` | 22 个交易日逐日拉取；每档 DP% = dark/(dark+regular)；给出 1D/3D/1W/1M 四个窗口的累计值，以及 D、D-5、D-21 三个单日快照；top8 按 dark 量排序，重心按 dark 量加权 |
 | darkpool | `/api/darkpool/{t}` | 大单定义为 ≥1 万股或 ≥$20 万，剔除竞价成交；现价取 DP NBBO 中点（盘后的话另外记录最后一笔 RTH 中点） |
-| option-trades | `/api/option-trades?ticker_symbol=` | 只提供最近一个交易日；只拉 premium ≥ $5 万的成交；按 ask/bid 净额汇总；strike 用 OCC 代码解析的值 |
+| option-trades | `/api/option-trades?ticker_symbol=` | 只提供最近一个交易日；只拉 premium ≥ $5 万的成交；每笔带 `cond`（成交 condition 的分类）；ask/bid 净额只汇总方向可读的成交（regular / sweep / sl_auction），全部成交在 `all_prints`，没计入的在 `not_directional`；strike 用 OCC 代码解析的值 |
 | gex-levels | `/api/stock/{t}/gex-levels` | 6 个交易日 × vol/oi 两种口径；记录墙的日间变化 |
 | greek-exposure | `/api/stock/{t}/greek-exposure` | 取 date == D 那一行，net = call + put |
 | short-interest | `/api/shorts/{t}/interest-float/v2` | 记录滞后天数 |
@@ -74,6 +79,8 @@ history/flow_iv/<T>.json      每个收完盘的交易日的 flow-IV（按 premi
 | short-data | `/api/shorts/{t}/data` | 取最新时间戳，另附每日序列 |
 
 ### 暗池价位的第二来源：UW 网站，经 DICloak，DICloak 不行时经 Zoey 的 Chrome（ZZ 2026-11-22 / 11-30）
+
+> **现在关着（ZZ 2026-12-02："用uw api啊"）**：12-01 起 Zoey 的 Chrome 里那个网站给的数一直晚两个交易日（12-01 17:00 说最新一天是 11-27，12-02 中午说是 11-30），跟不带登录信息时一样，所以那两天全靠 API 兜底，12-01 晚上的存档一只没存。现在 `uwsf/uwweb.py` 的 `SITE_DISABLED = True`：fetch.py 每次都等于加了 `--no-dicloak`，暗池价位只用 API，不碰任何浏览器，run_log 不再有 `src=` / `site_days=`，也不会有对不上的 @ZZ；`site_capture.py`（20:30 定时任务）只打一行"site off"就退出。改回 False 就恢复下面的做法，存档的 `--backfill 5` 会补回最近 6 天。
 
 ZZ："同时 fetch darkpool centroid from dicloak and uw api，比较是否一致，如果一致，优先返回 dicloak 的数据"；同一天又问"2D / 1W / 1M 的也可以用网页吗"。
 
@@ -106,7 +113,7 @@ option-trades 的聚合里另有 flow_iv：call/put 各自按 premium 加权的�
 
 `brief.py --date D --tickers A,B,... --cross-section <market_brief.json>`：把全名单截面（涨跌、SVR、DP 量对均值、大单参与度、net gamma）写进市场数据，daily_short/run.sh 在逐只分析前调用。
 
-每份 brief 开头有 `template_inputs`（ZZ 2026-10-17 的固定 7 段报告用，只有数字、不下结论）：常规时段 4H K 线（近 10 个交易日，由 ohlc-5m 合成，09:30–13:30 / 13:30–16:00）、DP 成本区和去掉收盘参考价单后的 2D 主要节点、当天暗池量的分布（`dark_pool.day_flow`：去掉收盘参考价单后最集中的 1% 价格带和占比、当天重心比开盘 / 最高或最低、重心有没有跟上当天的涨跌，ZZ 2026-11-12）、期权 premium 按类型 × 期限 × ask/bid × 单腿/多腿拆分、逐 strike 的 GEX 和 DEX（greek-exposure-strike 现在带 call/put delta）、IV 期限（7 / 30 天）、空头数据（UW + `finviz_si/<T>.json` 里的 Finviz SI）。
+每份 brief 开头有 `template_inputs`（ZZ 2026-10-17 的固定 7 段报告用，只有数字、不下结论）：常规时段 4H K 线（近 10 个交易日，由 ohlc-5m 合成，09:30–13:30 / 13:30–16:00）、DP 成本区和去掉收盘参考价单后的 2D 主要节点、当天暗池量的分布（`dark_pool.day_flow`：去掉收盘参考价单后最集中的 1% 价格带和占比、当天重心比开盘 / 最高或最低、重心有没有跟上当天的涨跌，ZZ 2026-11-12）、期权 premium 按类型 × 期限 × ask/bid × single / multi / unconf 拆分（single = 方向可读的成交，unconf = 方向未确认：Cross、带股票腿、场内、延迟报告；Olivia 2026-12-02，分类表 `uwsf/conditions.py`）、去掉方向未确认和多腿大单后的全日净 premium（`options.directional`）、方向未确认大单的合计和最大三项（`options.unconfirmed`；`largest` 里另有 `unconfirmed-prints` 这一步查到的配对成交 Standalone / Spread / Roll 和成交前后的 IV）、逐 strike 的 GEX 和 DEX（greek-exposure-strike 现在带 call/put delta）、IV 期限（7 / 30 天）、空头数据（UW + `finviz_si/<T>.json` 里的 Finviz SI）。
 
 ## 已经处理的数据坑
 

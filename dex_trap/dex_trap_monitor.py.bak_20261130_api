@@ -1,0 +1,324 @@
+"""#key-k  期权 trap 做空监控（ZZ 2026-11-30：「要跑的，发到 channel 1564041909075452017」）。
+
+规则 = 回测 ~/olivia_extract/bt/r_dex_trap24.py（她的话：「gex变化超级大 dp又不支持 就是有trap」；COHR 8/17 → 8/18），一个字不改：
+  1. 事件日（收盘后看）：当天上涨；净 DEX > 0；DEX 单日增幅在这只票过去 250 天（至少 150 天）的前 5%；净 GEX 从 < 0 变成 >= 0。
+     净 GEX / DEX = 现价 0.5–1.5 倍之间所有行权价的 call + put gamma / delta 敞口之和（UW greek-exposure/strike）。
+  2. trap：2 天暗池重心没有比 5 天重心高 1% 以上（现货没跟上）。      -> 发「⚠️ trap 预警」
+  3. 确认：之后 3 个交易日内，收盘跌破事件日的 5 天暗池 core 下沿（每天暗池成交 15% 分位价按量加权）。 -> 发「🔻 做空信号」，次日开盘空
+  4. 出场（ZZ 的赚了就走）：开盘进场后，5 天内第一次收盘赚钱就平；5 天都没赚就第 5 天收盘平。也记一个带止损的版本：收盘高过信号日最高价，次日开盘平。
+  5. 期权主导（20 天期权成交额 / 股票成交额 >= 0.032）和非期权主导分开出场（ZZ 2026-11-30「那你应该在监控里区分，非期权主导和期权主导的」）：
+     期权主导：赚了就走（上面第 4 条）。回测 57 笔每笔 +2.25%，91% 赚。
+     非期权主导：止盈 = 事件日前 10 天最低收盘（期权推涨开始之前的位置），挂单碰到就平；止损 = 收盘回到当天 21 天暗池重心之上，次日开盘平；
+       最多拿 10 天。止盈价不在进场价下方的，改用赚了就走。回测 64 笔每笔 +0.64%（赚了就走 +0.05%）；有止盈价的 42 笔 +1.23%，最差 −3.9%。
+     回测脚本 ~/olivia_extract/bt/r_dex_trap_tpsl.py。
+  6. 否决和提示（ZZ 2026-11-30「亏钱的笔，能不能用别的条件否决它们」；~/olivia_extract/bt/r_dex_trap_veto.py，8 个条件里两批都成立的只有 2 个）：
+     ⛔ 否决：确认日有大量 call 跟进（当天新开仓 call 成交额合计 >= 前 60 天中位数 2 倍且 >= $1M）。回测被否决的 20 笔每笔 −0.29%，留下的 79 笔 +1.59%。
+        信号照发，标 ⛔，单独记账（前测看否决对不对）。
+     ℹ️ 提示：大盘强（SPY 在 50 天均线上且 20 天上涨）。这种时候回测每笔 +0.86%，大盘不强时 +2.20%；只提示，不否决。
+  财报：未来 5 个交易日（这里按 7 个日历日）有财报的事件不报。
+回测结果（74 笔从没看过的新事件，2024-08 → 2026-05）：赚了就走每笔 +0.79%，82% 赚，比随机做空多 +1.11 [+0.24, +1.90]。
+
+用法：
+  python3 dex_trap_monitor.py            每天收盘后跑：更新数据、找事件和确认、跟踪已开的空单，打印要发的话；没东西打印 NO_REPLY
+  python3 dex_trap_monitor.py --seed     从回测数据建 cache（只跑一次）
+  python3 dex_trap_monitor.py --replay   用 cache 重放，检查和回测的确认日对得上
+  python3 dex_trap_monitor.py --dry      跑一遍但不改 state（看会发什么）
+  python3 dex_trap_monitor.py --morning  开盘前：查昨天确认的信号当天有没有大量 call 跟进（UW 次日 ~06:45 发布），发 ⛔ 否决 / ✅ 照做
+只发 ticker / 日期到 UW；token 从 ~/.openclaw/.env 读，不打印。
+"""
+import os, sys, json, time, datetime as dt, urllib.request, concurrent.futures as cf
+import numpy as np
+from zoneinfo import ZoneInfo
+HERE=os.path.dirname(os.path.abspath(__file__)); CACHE=os.path.join(HERE,'cache'); STATE=os.path.join(HERE,'state'); NY=ZoneInfo('America/New_York')
+BT=os.path.expanduser('~/olivia_extract/bt')
+f=lambda x: float(x) if x not in (None,'') else 0.0
+# ---------------------------------------------------------------- UW
+_tok=[None]; CALLS=[0]; LIMIT=[False]
+def tok():
+    if _tok[0] is None:
+        for line in open(os.path.expanduser('~/.openclaw/.env')):
+            if line.startswith('UW_API_TOKEN='): _tok[0]=line.split('=',1)[1].strip().strip('"').strip("'")
+    return _tok[0]
+def get(path):
+    if LIMIT[0]: return None
+    CALLS[0]+=1
+    req=urllib.request.Request('https://api.unusualwhales.com'+path,headers={'Authorization':'Bearer '+tok(),'Accept':'application/json','User-Agent':'Mozilla/5.0'})
+    for k in range(4):
+        try:
+            with urllib.request.urlopen(req,timeout=60) as r: return json.load(r)
+        except urllib.error.HTTPError as e:
+            body=e.read()[:300].decode(errors='ignore')
+            if 'daily_request_limit_hit' in body: LIMIT[0]=True; return None
+            if e.code in (404,422): return None
+            time.sleep(2+2*k)
+        except Exception: time.sleep(2+2*k)
+    return None
+# ---------------------------------------------------------------- per-name math (same as r_dex_trap24.run)
+def centroid(levels):
+    a=[(p,w) for p,w,*_ in (levels or []) if w and w>0]
+    if not a: return None
+    return sum(p*w for p,w in a)/sum(w for _,w in a)
+def edge15(levels):
+    a=sorted((p,w) for p,w,*_ in (levels or []) if w and w>0)
+    if not a: return None,0.0
+    tot=sum(w for _,w in a); c=0.0
+    for p,w in a:
+        c+=w
+        if c/tot>=0.15: return p,tot
+    return a[-1][0],tot
+def net_from_rows(rows,raw):
+    r=[x for x in rows if x[0] and 0.5*raw<=x[0]<=1.5*raw]
+    if len(r)<5: return None
+    return [sum((x[1] or 0)+(x[2] or 0) for x in r), sum((x[3] or 0)+(x[4] or 0) for x in r)]
+def raw_close(c,levels):
+    t1=centroid(levels)
+    if t1 is None: return c
+    return c if 0.7<t1/c<1.4 else t1
+def roll_centroid(days,dp,i,n):
+    pw=w=0.0
+    for d in days[max(0,i-n+1):i+1]:
+        for p,v,*_ in dp.get(d) or []:
+            if v and v>0: pw+=p*v; w+=v
+    return pw/w if w>0 else None
+def c21_at(c,days,k):
+    """21-session dark-pool centroid ending at days[k] (split-era days carry their mass at the close)"""
+    pw=w=0.0; m_=0
+    for d in days[max(0,k-20):k+1]:
+        a=[(p,v) for p,v,*_ in (c['dp'].get(d) or []) if v and v>0]
+        if not a: continue
+        s_=sum(v for _,v in a); m=sum(p*v for p,v in a)/s_; cl=c['px'][d][3]
+        if not 0.7<m/cl<1.4: m=cl
+        pw+=m*s_; w+=s_; m_+=1
+    return pw/w if (w>0 and m_>=15) else None
+def call_follow(t,D):
+    """opening-call premium (OI up by at least half the volume) traded ON day D vs the median of the prior 60 sessions.  Same as the backtest:
+    UW oi-change rows are keyed by their last_date (the session the trades happened), so day D's trades come with the file published the NEXT morning (~06:45 ET).
+    Returns (veto True/False, premium) or (None, None) when day D is not published yet."""
+    p=os.path.join(CACHE,f'oi_{t}.json'); O=json.load(open(p)) if os.path.exists(p) else {}
+    c=load(t); days=[d for d in sorted(c['px']) if d<=D][-61:]
+    allp=sorted(c['px']); after=[d for d in allp if d>D]
+    today=today_et().isoformat(); nxt=after[0] if after else today      # the file that carries day D's trades
+    fetch=[d for d in allp if days[0]<d<=D]+[nxt]
+    for q in fetch:
+        if q in O.get('_fetched',[]): continue
+        j=get(f'/api/stock/{t}/oi-change?date={q}&limit=50')
+        if j is None or 'data' not in j: continue
+        for r in j['data']:
+            ld=str(r.get('last_date') or '')[:10]; sym=r.get('option_symbol') or ''
+            if not ld or len(sym)<9: continue
+            O.setdefault(ld,0.0)
+            if sym[-9]=='C':
+                dif=f(r.get('oi_diff_plain')); vol=f(r.get('volume'))
+                if dif>0 and dif>=0.5*vol: O[ld]+=f(r.get('prev_total_premium'))
+        if j['data']: O.setdefault('_fetched',[]).append(q)
+    json.dump(O,open(p,'w'))
+    if D not in O: return None,None
+    hist=[O[d] for d in days[:-1] if d in O]
+    if len(hist)<20: return None,O[D]
+    med=float(np.median(hist)); return bool(med>0 and O[D]>=2*med and O[D]>=1e6),O[D]
+def spy_strong(D):
+    o=get('/api/stock/SPY/ohlc/1d?timeframe=6M&limit=200'); px={str(r.get('date') or r.get('start_time'))[:10]:f(r['close']) for r in ((o or {}).get('data') or [])}
+    ds=[d for d in sorted(px) if d<=D]
+    if len(ds)<51: return None
+    C_=np.array([px[d] for d in ds]); return bool(C_[-1]>C_[-50:].mean() and C_[-1]>C_[-21])
+def ratio20(days,px,ov,i):
+    x=[]
+    for d in days[max(0,i-19):i+1]:
+        if d in ov and px[d][4]>0 and px[d][3]>0: x.append((ov[d][2]+ov[d][3])/(px[d][3]*px[d][4]))
+    return float(np.mean(x)) if len(x)>=10 else None
+def scan(c):
+    """c = cache dict of one name.  Returns (events, confirmations) as lists of dicts over the whole cached history."""
+    px=c['px']; days=sorted(px); n=len(days); C=np.array([px[d][3] for d in days],float); dp=c['dp']; gd=c['gd']
+    gex=np.array([gd[d][0] if d in gd else np.nan for d in days]); dex=np.array([gd[d][1] if d in gd else np.nan for d in days]); dd=np.diff(dex,prepend=np.nan)
+    er=sorted(c.get('er',[])); ev=[]; cf_=[]
+    for i in range(1,n):
+        d=days[i]; past=dd[max(0,i-250):i]; past=past[~np.isnan(past)]
+        if np.isnan(dd[i]) or np.isnan(gex[i]) or np.isnan(gex[i-1]) or len(past)<150: continue
+        if not (C[i]>C[i-1] and dex[i]>0 and dd[i]>=np.percentile(past,95) and gex[i-1]<0<=gex[i]): continue
+        s2=roll_centroid(days,dp,i,2); m5=roll_centroid(days,dp,i,5)
+        if s2 is None or m5 is None or s2>=m5*1.01: continue
+        d0=dt.date.fromisoformat(d)
+        if any(0<(dt.date.fromisoformat(x)-d0).days<=7 for x in er): continue
+        e=[edge15(dp.get(days[k])) for k in range(max(0,i-4),i+1)]; e=[(p,v) for p,v in e if p is not None and v>0]
+        if not e: continue
+        lo=sum(p*v for p,v in e)/sum(v for _,v in e); t1=centroid(dp.get(d))
+        if t1 and not 0.7<t1/C[i]<1.4: lo=lo*C[i]/t1
+        prev=dd[i-1] if not np.isnan(dd[i-1]) else None
+        rec=dict(t=c['t'],d=d,close=float(C[i]),core_lo=round(float(lo),4),dex=float(dex[i]),dex_prev=float(dex[i-1]) if not np.isnan(dex[i-1]) else None,gex=float(gex[i]),gex_prev=float(gex[i-1]),ratio=ratio20(days,px,c.get('ov',{}),i))
+        ev.append(rec)
+        tp=float(C[max(0,i-10):i].min())
+        for k in range(i+1,min(i+4,n)):
+            if C[k]<lo: cf_.append(dict(rec,conf_d=days[k],conf_close=float(C[k]),stop=float(px[days[k]][1]),tp=tp)); break
+    return ev,cf_
+# ---------------------------------------------------------------- cache
+def cpath(t): return os.path.join(CACHE,f'{t}.json')
+def load(t):
+    p=cpath(t); return json.load(open(p)) if os.path.exists(p) else None
+def save(c):
+    days=sorted(c['px'])[-420:]; c['px']={d:c['px'][d] for d in days}; keep=set(days[-40:])
+    c['dp']={d:v for d,v in c['dp'].items() if d in keep}; c['gd']={d:v for d,v in c['gd'].items() if d>=days[0]}; c['ov']={d:v for d,v in c.get('ov',{}).items() if d in set(days[-60:])}
+    json.dump(c,open(cpath(c['t']),'w'))
+def seed():
+    """build cache/ from the backtest files (names = the 281 tested + the 19 option-dominated names)"""
+    sys.path.insert(0,BT); os.chdir(BT)
+    import r_dp_migrate as DM
+    names=[]
+    for smp,t,px0,lv,G,*_ in DM.names():
+        if t=='WOLF': continue
+        names.append((t,smp,lv,G))
+    U=json.load(open('uw_optdom_universe.json'))['order'][:60]
+    for t in U: names.append((t,'optdom',json.load(open(f'uw_optdom_dp/{t}.json')),json.load(open(f'uw_optdom_gex/{t}.json'))))
+    ER={}; ER.update(DM.RM.ER); [ER.update(json.load(open(p))) for p in ('uw_oos_er.json','uw_oos2_er.json','uw_oos3_er.json','uw_optdom_er.json')]
+    out=[]
+    for t,grp,lv,G in names:
+        pxp=f'uw_full_px/{t}.json' if os.path.exists(f'uw_full_px/{t}.json') else f'uw_optdom_px/{t}.json'
+        px=json.load(open(pxp)); px=px.get('px',px)
+        G2=json.load(open(f'uw_gex24/{t}.json')) if os.path.exists(f'uw_gex24/{t}.json') else {}; GG={**G2,**G}
+        D2=json.load(open(f'uw_dp24/{t}.json')) if os.path.exists(f'uw_dp24/{t}.json') else {}; DP={**D2,**lv}
+        gd={}
+        for d,rows in GG.items():
+            if d not in px: continue
+            v=net_from_rows(rows,raw_close(px[d][3],DP.get(d)))
+            if v: gd[d]=v
+        ov=json.load(open(f'uw_optvol/{t}.json')) if os.path.exists(f'uw_optvol/{t}.json') else {}
+        c=dict(t=t,grp=grp,px=px,gd=gd,dp=DP,ov=ov,er=sorted(ER.get(t,[])))
+        json.dump(c,open(cpath(t)+'.full','w')); save(dict(c)); out.append((t,grp))
+    json.dump(out,open(os.path.join(HERE,'names.json'),'w')); print('seeded',len(out),'names')
+# ---------------------------------------------------------------- daily update
+def today_et(): return dt.datetime.now(NY).date()
+def update(t,c,D):
+    """fetch day D for one name: bar, gamma rows, dark pool levels, option volume"""
+    o=get(f'/api/stock/{t}/ohlc/1d?timeframe=1M&limit=30')
+    for r in (o or {}).get('data') or []:
+        d=str(r.get('date') or r.get('start_time'))[:10]; c['px'][d]=[f(r['open']),f(r['high']),f(r['low']),f(r['close']),f(r.get('total_volume') or r.get('volume'))]
+    if D not in c['px']: return False
+    j=get(f'/api/darkpool/{t}/price-levels?date={D}')
+    if j and 'data' in j: c['dp'][D]=[[f(r['price']),f(r['dark_pool_volume']),f(r['regular_volume'])] for r in j['data']]
+    g=get(f'/api/stock/{t}/greek-exposure/strike?date={D}')
+    if g and g.get('data'):
+        rows=[[f(r['strike']),f(r.get('call_gex')),f(r.get('put_gex')),f(r.get('call_delta')),f(r.get('put_delta'))] for r in g['data']]
+        v=net_from_rows(rows,raw_close(c['px'][D][3],c['dp'].get(D)))
+        if v: c['gd'][D]=v
+    ov=get(f'/api/stock/{t}/options-volume?limit=30')
+    for r in (ov or {}).get('data') or []: c.setdefault('ov',{})[r['date']]=[f(r.get('call_volume')),f(r.get('put_volume')),f(r.get('call_premium')),f(r.get('put_premium'))]
+    return D in c['gd'] and D in c['dp']
+def refresh_earnings(t,c):
+    e=get(f'/api/earnings/{t}')
+    if e and e.get('data'): c['er']=sorted({str(r.get('report_date'))[:10] for r in e['data'] if r.get('report_date')})
+def fmt_ratio(r): return '' if r is None else (f"，期权主导 {r:.3f}" if r>=0.032 else f"，期权占比 {r:.3f}")
+def run(dry=False):
+    D=os.environ.get('DEX_TRAP_DATE') or today_et().isoformat(); st_p=os.path.join(STATE,'state.json'); S=json.load(open(st_p)) if os.path.exists(st_p) else dict(done=[],watch=[],open=[],closed=[])
+    if dt.date.fromisoformat(D).weekday()>=5 or D in S['done']: print('NO_REPLY'); return
+    names=json.load(open(os.path.join(HERE,'names.json'))); C={t:load(t) for t,_ in names}
+    weekly=(dt.date.fromisoformat(D).weekday()==0)
+    def one(t):
+        c=C[t]
+        if c is None: return t,False
+        if weekly: refresh_earnings(t,c)
+        return t,update(t,c,D)
+    with cf.ThreadPoolExecutor(8) as ex: res=dict(ex.map(one,[t for t,_ in names]))
+    have=sum(res.values())
+    if LIMIT[0] or have<0.6*len(names):
+        log(dict(d=D,ts=time.time(),note='data not ready',have=have,n=len(names),calls=CALLS[0],limit=LIMIT[0]))
+        print('NO_REPLY'); return            # UW has not published today's data yet; the next scheduled run tries again
+    msgs=[]; new_watch=[]; new_sig=[]
+    for t,_ in names:
+        c=C[t]
+        if not c or not res.get(t): continue
+        if not dry: save(c)
+        ev,cfs=scan(c)
+        for e in ev:
+            if e['d']==D: new_watch.append(e)
+        for e in cfs:
+            if e['conf_d']==D: new_sig.append(e)
+    # open positions: entry at the next open, exit by ZZ's rule
+    still=[]; exits=[]
+    for p in S['open']:
+        c=C.get(p['t']); px=c['px'] if c else {}; alld=sorted(px); days=[d for d in alld if d>p['conf_d']]
+        if not days: still.append(p); continue
+        e=px[days[0]][0]; p['entry']=e; p['entry_d']=days[0]
+        mode=p.get('mode') or ('zz' if (p.get('ratio') or 0)>=0.032 else 'tpsl'); p['mode']=mode
+        z=None
+        for k,d in enumerate(days[:5]):
+            if px[d][3]<e: z=dict(d=d,px=px[d][3],pnl=(1-px[d][3]/e)*100,day=k+1,how='赚了就走'); break
+        if z is None and len(days)>=5: d=days[4]; z=dict(d=d,px=px[d][3],pnl=(1-px[d][3]/e)*100,day=5,how='5 天没赚')
+        t2=None; tp=p.get('tp'); tp=tp if (tp is not None and tp<e) else None
+        for k,d in enumerate(days[:10]):
+            if k>0:
+                pd=days[k-1]; c21=c21_at(c,alld,alld.index(pd))
+                if c21 is not None and px[pd][3]>c21: t2=dict(d=d,px=px[d][0],pnl=(1-px[d][0]/e)*100,day=k+1,how=f'止损（{pd[5:]} 收盘 {px[pd][3]:.2f} 回到 21 天暗池重心 {c21:.2f} 之上）'); break
+            if tp is not None and px[d][2]<=tp: fx=min(tp,px[d][0]); t2=dict(d=d,px=fx,pnl=(1-fx/e)*100,day=k+1,how=f'止盈（碰到起涨点 {tp:.2f}）'); break
+            if tp is None and k<5 and px[d][3]<e: t2=dict(d=d,px=px[d][3],pnl=(1-px[d][3]/e)*100,day=k+1,how='没有止盈价，赚了就走'); break
+        if t2 is None and len(days)>=10: d=days[9]; t2=dict(d=d,px=px[d][3],pnl=(1-px[d][3]/e)*100,day=10,how='满 10 天')
+        main=z if mode=='zz' else t2
+        if main: p['exit']=main; p['exit_zz']=z; p['exit_tpsl']=t2; exits.append(p)
+        else: still.append(p)
+    strong=spy_strong(D) if new_sig else None
+    for e in new_sig:
+        e['veto']=None   # day D's option trades are published tomorrow ~06:45 ET; the --morning run decides
+        still.append(dict(t=e['t'],d=e['d'],conf_d=e['conf_d'],core_lo=e['core_lo'],stop=e['stop'],ratio=e['ratio'],tp=e.get('tp'),mode='zz' if (e['ratio'] or 0)>=0.032 else 'tpsl',veto=None,spy_strong=strong))
+    # messages (short: one line per name)
+    md=lambda d: d[5:].replace('-','/')
+    if new_sig:
+        msgs.append(f"🔻 **期权 trap 做空信号** {md(D)} 收盘（明天开盘空；期权主导的赚了就走，非期权主导的按起涨点止盈、21 天暗池重心止损）")
+        if strong: msgs.append("ℹ️ 大盘强（SPY 在 50 天线上且 20 天上涨）：回测这种时候每笔 +0.86%，大盘不强时 +2.20%")
+        for e in sorted(new_sig,key=lambda e:-(e['ratio'] or 0)):
+            if (e['ratio'] or 0)>=0.032: plan='出场：赚了就走（5 天内第一次收盘赚钱）'
+            else:
+                c=C[e['t']]; alld=sorted(c['px']); c21=c21_at(c,alld,alld.index(e['conf_d'])); tp=e.get('tp')
+                plan=('止盈 '+(f"{tp:.2f}（起涨点）" if tp is not None and tp<e['conf_close'] else '无（起涨点不在下方，改用赚了就走）'))+(f"，止损：收盘回到 21 天暗池重心之上（现在 {c21:.2f}）" if c21 else '')+'，最多 10 天'
+            vt=' ｜明早开盘前查今天有没有大量 call 跟进，有就否决'
+            msgs.append(f"- {e['t']} 收 {e['conf_close']:.2f} 跌破暗池 core {e['core_lo']:.2f}（{md(e['d'])} 期权突然看多、暗池没跟上{fmt_ratio(e['ratio'])}）| {plan}{vt}")
+    if new_watch:
+        msgs.append(f"⚠️ **trap 预警** {md(D)}（GEX 翻正 + DEX 暴增，暗池没跟上；3 天内收盘跌破下面的价位才空）")
+        for e in sorted(new_watch,key=lambda e:-(e['ratio'] or 0)):
+            mult=f"DEX ×{e['dex']/e['dex_prev']:.1f}" if e['dex_prev'] and e['dex_prev']>0 else "DEX 由负转正"
+            msgs.append(f"- {e['t']} 收 {e['close']:.2f}，{mult}，跌破 {e['core_lo']:.2f} 才算确认{fmt_ratio(e['ratio'])}")
+    if exits:
+        msgs.append(f"📒 **平仓**")
+        for p in exits:
+            x=p['exit']; other=p.get('exit_tpsl') if p['mode']=='zz' else p.get('exit_zz')
+            on=('另一种出场（起涨点止盈 + 21 天重心止损）' if p['mode']=='zz' else '另一种出场（赚了就走）')+(f" {other['pnl']:+.1f}%" if other else ' 还没结束')
+            msgs.append(f"- {'⛔' if p.get('veto') else ''}{p['t']}（{'期权主导' if p['mode']=='zz' else '非期权主导'}）{md(p['entry_d'])} 开 {p['entry']:.2f} 空 → {md(x['d'])} {x['px']:.2f}，{x['pnl']:+.1f}%（第 {x['day']} 天，{x['how']}）｜{on}")
+    if not dry:
+        S['done']=(S['done']+[D])[-30:]; S['open']=still; S['closed']+=exits; S['watch']=(S.get('watch',[])+new_watch)[-200:]
+        json.dump(S,open(st_p,'w'),ensure_ascii=False,indent=1)
+        log(dict(d=D,ts=time.time(),watch=new_watch,signals=new_sig,exits=exits,calls=CALLS[0],have=have))
+    print('\n'.join(msgs) if msgs else 'NO_REPLY')
+def morning():
+    """before the open: decide the call-follow veto for signals confirmed on the previous session"""
+    st_p=os.path.join(STATE,'state.json'); S=json.load(open(st_p)) if os.path.exists(st_p) else None
+    D=os.environ.get('DEX_TRAP_DATE') or today_et().isoformat()
+    now=dt.datetime.now(NY)
+    if not S or dt.date.fromisoformat(D).weekday()>=5 or (not os.environ.get('DEX_TRAP_DATE') and now.hour*60+now.minute>9*60+25): print('NO_REPLY'); return
+    todo=[p for p in S['open'] if p.get('veto') is None and not p.get('veto_checked') and p['conf_d']<D]
+    if not todo: print('NO_REPLY'); return
+    msgs=[]; done=0
+    for p in todo:
+        v,prem=call_follow(p['t'],p['conf_d'])
+        if v is None and prem is None: continue          # not published yet; the next run tries again
+        p['veto']=bool(v); p['veto_checked']=D; p['call_prem']=prem; done+=1
+        msgs.append(f"- {p['t']}："+(f"⛔ 否决，{p['conf_d'][5:].replace('-','/')} 有大量 call 跟进（新开仓 call ${prem/1e6:.1f}M，平时的 2 倍以上；回测这类每笔 −0.29%），只记账不建议做" if v else f"✅ 没有大量 call 跟进（新开仓 call ${(prem or 0)/1e6:.1f}M），开盘照空"))
+    if not done: print('NO_REPLY'); return
+    json.dump(S,open(st_p,'w'),ensure_ascii=False,indent=1); log(dict(d=D,ts=time.time(),morning=[(p['t'],p.get('veto')) for p in todo],calls=CALLS[0]))
+    print(f"☀️ **开盘前否决检查** {D[5:].replace('-','/')}\n"+'\n'.join(msgs))
+def log(rec):
+    with open(os.path.join(STATE,'log.jsonl'),'a') as fh: fh.write(json.dumps(rec,ensure_ascii=False)+'\n')
+def replay():
+    """recompute confirmations from the full seed files and compare with the backtest's confirmed trap events"""
+    names=json.load(open(os.path.join(HERE,'names.json'))); mine=set()
+    for t,_ in names:
+        p=cpath(t)+'.full'
+        if not os.path.exists(p): continue
+        c=json.load(open(p)); _,cfs=scan(c)
+        for e in cfs:
+            if e['d']>='2024-06-01': mine.add((t,e['d'],e['conf_d']))
+    bt=json.load(open(os.path.join(BT,'res_dex_trap24_trades.json'))); theirs={(e['t'],e['d'],e['conf']['d']) for e in bt if e['trap'] and 'conf' in e}
+    both=mine&theirs; print(f"回放确认 {len(mine)} 个，回测确认 {len(theirs)} 个，对上 {len(both)} 个；只在回放 {len(mine-theirs)}，只在回测 {len(theirs-mine)}")
+    print(' 只在回放（前 10）:',sorted(mine-theirs)[:10]); print(' 只在回测（前 10）:',sorted(theirs-mine)[:10])
+if __name__=='__main__':
+    a=sys.argv[1:]
+    if '--seed' in a: seed()
+    elif '--replay' in a: replay()
+    elif '--morning' in a: morning()
+    else: run(dry='--dry' in a)

@@ -28,7 +28,7 @@ from uwsf import dpalert, sitestore  # noqa: E402
 from uwsf import watchlist as W  # noqa: E402
 from uwsf.client import API_DISABLED, UWClient, UWError, load_token  # noqa: E402
 from uwsf.layers import NY, Calendar, Config, Ctx, _levels, compare_levels, rows_of  # noqa: E402
-from uwsf.uwweb import NAMES, UWWeb, WebUnavailable, dark_levels_path, site_sessions  # noqa: E402
+from uwsf.uwweb import NAMES, SITE_DISABLED, UWWeb, WebUnavailable, dark_levels_path, site_sessions  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DPZONE = os.path.join(os.path.dirname(HERE), "daily_short", "dpzone")
@@ -56,6 +56,10 @@ def main(argv=None):
     tickers = [t.strip().upper() for t in a.tickers.split(",") if t.strip()] or default_tickers()
     K = max(0, min(a.backfill, 60))
 
+    if SITE_DISABLED:   # ZZ 2026-12-02 "用uw api啊": no browser is touched, nothing saved
+        print(f"{datetime.now(NY):%Y-%m-%d %H:%M} ET: UW site off (uwsf/uwweb.SITE_DISABLED, ZZ 2026-12-02 \"用uw api啊\"): "
+              "dark pool price levels come from the API alone; nothing saved")
+        return 0
     client = UWClient("" if API_DISABLED else load_token())   # API off: only answers already in the disk cache
     web = UWWeb()
     try:

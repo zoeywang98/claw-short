@@ -4,7 +4,8 @@
 snapshot.json is 2-11 MB per ticker. brief.json keeps the fields SHORT_ENGINE sections 2-8 read, including
 the raw record lists (block trades, option trades, per-day DP levels, every OI-change / option contract),
 re-encoded as {"columns": [...], "rows": [[...]]} tables so no field is lost but keys are not repeated per row.
-Dropped: layers the engine never reads (spot-gex, options-pulse intraday, offlit-levels, greek-exposure-strike,
+Dropped: layers the engine never reads (UW's gex-levels / greek-exposure / greek-exposure-strike / spot-gex: GEX and
+DEX come from the menthorq layer since ZZ 2026-12-03; options-pulse intraday, offlit-levels,
 lit-blocks raw prints, other names' screener rows) and constant per-row fields hoisted to the table header.
 
 usage: python3 brief.py --date YYYY-MM-DD [--tickers NBIS,AXTI]
@@ -16,8 +17,10 @@ import sys
 from collections import defaultdict
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-CORE = ["darkpool-levels", "darkpool", "option-trades", "gex-levels",
-        "greek-exposure", "short-interest", "short-volume", "short-data"]
+sys.path.insert(0, PROJECT_DIR)
+from uwsf.conditions import REPORT_BUCKET, cond_class, flow_group  # noqa: E402
+CORE = ["darkpool-levels", "darkpool", "option-trades", "menthorq",   # menthorq replaced UW gex-levels + greek-exposure
+        "short-interest", "short-volume", "short-data"]                 # (ZZ 2026-12-03)
 
 
 def rnd(o):
@@ -142,21 +145,82 @@ def option_trades(layers, f):
     return {"min_premium": d.get("min_premium"), "truncated": d.get("truncated"), "aggregates": agg, "trades": trades}
 
 
-def gex(layers):
-    d = data(layers, "gex-levels")
-    out = pick(d, ["levels_date", "day_over_day_change"])
-    for k in ("latest", "latest_oi"):
-        if k in d:
-            out[k] = {kk: vv for kk, vv in d[k].items() if kk != "nearby_flips"}
-    out["series"] = {src: [pick(x, ["date", "call_wall", "put_wall", "gamma_flip", "gamma_magnet"]) for x in rows]
-                     for src, rows in (d.get("series") or {}).items()}
-    return out
+def menthorq(layers):
+    """MenthorQ's GEX / DEX summary (ZZ 2026-12-03: "以后gex dex vex用menthorq取的，不要用uw api的"); per strike in
+    template_inputs.dealer. UW's gex-levels / greek-exposure / greek-exposure-strike are no longer in the brief."""
+    lay = layers.get("menthorq") or {}
+    d = lay.get("data") or {}
+    if lay.get("status") != "RAN" or not d:
+        return {"missing": lay.get("reason") or "menthorq layer missing"}
+    return {**pick(d, ["source", "frequency", "snapshot_et", "spot", "totals", "levels", "net_gex_series"]),
+            "units": "US dollars, open-interest basis, all expirations (MenthorQ)"}
+
+
+DEX_DEF = ("strikes in (spot, spot*1.3]; dense = net_dex < 0 and at least half of the most negative one; first_positive = "
+           "first strike above the last strike still at <= -25% of the most negative, with net_dex >= +10% of it")
+
+
+def dealer_inputs(L, spot):
+    """template_inputs.dealer from MenthorQ (ZZ 2026-12-03: "以后gex dex vex用menthorq取的，不要用uw api的"). The node and
+    DEX-zone rules are the ones used on UW's numbers before, now on MenthorQ's per-strike rows (all expirations, OI
+    basis; call side = (abs + net) / 2, put side = (net - abs) / 2). Flip = MenthorQ's HVL, walls = its Call
+    Resistance / Put Support. MenthorQ missing: every field empty and `missing` says why (no UW fallback)."""
+    lay = L.get("menthorq") or {}
+    mq = lay.get("data") or {}
+    if lay.get("status") != "RAN" or not mq:
+        return {"source": "menthorq", "missing": lay.get("reason") or "menthorq layer missing", "net_gex_series": [],
+                "totals": None, "gamma_flip": {"hvl": None}, "walls": None, "strikes_spot_pm20pct": None,
+                "put_gamma_nodes_below_spot": [], "put_gamma_nodes_above_spot": [], "call_gamma_nodes_above_spot": [],
+                "dex_above_spot": {"dense_negative": [], "dense_low": None, "dense_high": None,
+                                   "first_positive_above_dense": None, "definition": DEX_DEF}}
+    lv, tot = mq.get("levels") or {}, mq.get("totals") or {}
+    spot = spot or mq.get("spot")
+
+    def side(r):   # [strike, net_gex, abs_gex, net_dex, ...] -> [strike, call_gex, put_gex, net_gex, net_dex]
+        net, ab = r[1], r[2]
+        ok = net is not None and ab is not None
+        return [r[0], (ab + net) / 2 if ok else None, (net - ab) / 2 if ok else None, net, r[3]]
+
+    strikes = [side(r) for r in ((mq.get("strikes") or {}).get("rows") or []) if r and r[0] is not None]
+    near = [s for s in strikes if spot and spot * 0.8 <= s[0] <= spot * 1.2]
+    below = [s for s in near if s[0] < spot]
+    above = [s for s in near if s[0] > spot]
+    dex_above = [s for s in strikes if spot and spot < s[0] <= spot * 1.3]
+    neg = [s for s in dex_above if (s[4] or 0) < 0]
+    biggest = max((-s[4] for s in neg), default=0)
+    dense = [s for s in neg if -s[4] >= 0.5 * biggest] if biggest else []
+    first_pos = None
+    if dense:   # above the last still-heavy negative strike, the first clearly positive one (tiny strikes ignored)
+        last_heavy = max(s[0] for s in neg if -s[4] >= 0.25 * biggest)
+        first_pos = next((s[0] for s in dex_above if s[0] > last_heavy and (s[4] or 0) >= 0.1 * biggest), None)
+    return {
+        "source": "menthorq", "frequency": mq.get("frequency"), "snapshot_et": mq.get("snapshot_et"),
+        "units": "US dollars (MenthorQ)",
+        "net_gex_series": [pick(x, ["date", "net_gex", "net_dex", "intraday"]) for x in (mq.get("net_gex_series") or [])[-5:]],
+        "totals": pick(tot, ["net_gex", "call_gex", "put_gex", "net_dex"]),
+        "gamma_flip": {"hvl": lv.get("hvl"), "hvl_0dte": lv.get("hvl_0dte")},
+        "walls": {k: lv.get(k) for k in ("call_resistance", "put_support", "call_resistance_0dte", "put_support_0dte",
+                                         "gamma_wall_0dte")},
+        "strikes_spot_pm20pct": {"columns": ["strike", "call_gex", "put_gex", "net_gex", "net_dex"], "rows": near,
+                                 "source": "MenthorQ net-gex-all-exp: open-interest basis, all expirations"},
+        "put_gamma_nodes_below_spot": [[s[0], s[2]] for s in sorted(below, key=lambda s: s[2] or 0)[:3]],
+        "put_gamma_nodes_above_spot": [[s[0], s[2]] for s in sorted(above, key=lambda s: s[2] or 0)[:2]],
+        "call_gamma_nodes_above_spot": [[s[0], s[1]] for s in sorted(above, key=lambda s: -(s[1] or 0))[:3]],
+        "dex_above_spot": {"dense_negative": [[s[0], s[4]] for s in dense],
+                           "dense_low": min((s[0] for s in dense), default=None),
+                           "dense_high": max((s[0] for s in dense), default=None),
+                           "first_positive_above_dense": first_pos, "definition": DEX_DEF},
+    }
 
 
 FINVIZ_DIR = os.path.join(PROJECT_DIR, "finviz_si")   # <T>.json from workspace-claw-general/finviz/fv_short_interest.py
+IV_MOVE = 0.01            # one vol point: smaller IV changes around an unconfirmed flow read as "flat" (ours)
+UW_NET_PREMIUM_CAP = 2_000_000.0   # UW's net premium counts at most $2M of any one print. Found 2026-12-03 on the archived
+                                   # full tape: with this cap the prints reproduce UW's day and per-minute net premium to
+                                   # the dollar (GOOGL 2026-11-19, 520 minutes; 436 stored ticker-days). Whatever is taken
+                                   # out of UW's day figure has to be capped the same way.
 FINVIZ_MAX_LAG_DAYS = 3   # a Finviz file fetched more than this many days after D is not used (replays of old days)
 CLOSE_REF_CONDS = ("prior_reference_price", "average_price_trade")
-ML_CODES = {"mlet", "mlat", "mlct", "mlft", "tlet", "tlat", "tlct", "tlft"}   # UW multi-leg trade codes
 
 
 def _tenor(dte):
@@ -164,16 +228,18 @@ def _tenor(dte):
 
 
 def _tape_items(L, target):
-    """(type, dte, side, premium, legs, sweep, sym, size, oi) per print: option-trades when the fetch has them,
-    else UW flow alerts (each alert split into its ask and bid premium). Futures-floor prints are left out."""
+    """(type, dte, side, premium, group, sweep, sym, size, oi, cond) per print: option-trades when the fetch has them,
+    else UW flow alerts (each alert split into its ask and bid premium; floor alerts left out, cond None).
+    group (uwsf/conditions.py, Olivia 2026-12-02): single = the condition shows a side (regular / sweep / single-leg
+    auction); multi = one leg of a multi-leg strategy; unconf = direction unconfirmed (cross, stock-tied, floor, late)."""
     import datetime as _dt
     trades = data(L, "option-trades").get("trades") or []
     for r in trades:
-        if "futures_floor" in (r.get("report_flags") or []) or r.get("dte") is None:
+        if r.get("dte") is None:
             continue
-        yield (r.get("type"), r["dte"], r.get("side"), r.get("premium") or 0,
-               "multi" if r.get("code") in ML_CODES else "single", bool(r.get("sweep")), r.get("sym"),
-               r.get("size"), r.get("open_interest"))
+        cond = r.get("cond") or cond_class(r.get("code"), r.get("report_flags"))
+        yield (r.get("type"), r["dte"], r.get("side"), r.get("premium") or 0, flow_group(cond), bool(r.get("sweep")),
+               r.get("sym"), r.get("size"), r.get("open_interest"), cond)
     if trades or not target:
         return
     d0 = _dt.date.fromisoformat(target)
@@ -186,7 +252,7 @@ def _tape_items(L, target):
             prem = a.get(f"{side}_premium") or 0
             if prem:
                 yield (a.get("type"), dte, side, prem, legs, bool(a.get("sweep")), a.get("sym"), None,
-                       a.get("open_interest"))
+                       a.get("open_interest"), None)
 
 
 def _bucket_of(price, level_rows):
@@ -397,10 +463,27 @@ def template_inputs(snap, L):
     prior_avg = {k: (sum(r.get(k) or 0 for r in prior) / len(prior)) if prior else None for k in keys}
     split, sweeps = defaultdict(float), defaultdict(float)
     far = defaultdict(lambda: defaultdict(lambda: [0.0, 0, None]))
-    for typ, dte, side, prem, legs, sweep, sym, size, oi in _tape_items(L, snap.get("target_date")):
+    removed = {"call": 0.0, "put": 0.0}        # ask - bid premium of the prints that are not `single`, each capped as UW caps it
+    unconf_by, multi_total = defaultdict(float), 0.0
+    unconf_items = defaultdict(lambda: [0.0, 0, 0.0, 0.0, None])   # (sym, bucket) -> premium, contracts, ask, bid, oi
+    for typ, dte, side, prem, legs, sweep, sym, size, oi, cond in _tape_items(L, snap.get("target_date")):
         split[f"{typ}|{_tenor(dte)}|{side}|{legs}"] += prem
         if sweep and dte <= 30:
             sweeps[f"{typ}|{side}"] += prem
+        if legs != "single" and typ in removed and side in ("ask", "bid"):
+            counted = min(prem, UW_NET_PREMIUM_CAP)      # what UW's day figure holds of this print
+            removed[typ] += counted if side == "ask" else -counted
+        if legs == "multi":
+            multi_total += prem
+        elif legs == "unconf":
+            bucket = REPORT_BUCKET.get(cond, "other")
+            unconf_by[bucket] += prem
+            it = unconf_items[(sym, bucket)]
+            it[0] += prem
+            it[1] += size or 0
+            if side in ("ask", "bid"):
+                it[2 if side == "ask" else 3] += prem
+            it[4] = oi
         if dte > 90 and legs == "single" and side in ("ask", "bid"):
             a = far[f"{typ}|{side}"][sym]
             a[0] += prem
@@ -408,15 +491,81 @@ def template_inputs(snap, L):
             a[2] = oi
     tape_src = "option-trades" if data(L, "option-trades").get("trades") else \
         ("flow-alerts" if data(L, "flow-alerts").get("alerts") else "missing")
+    # UW's day net premium counts every print by its side, up to $2M a print. Take the direction-unconfirmed and multi-leg prints of the
+    # tape back out (Olivia 2026-12-02). Only possible when the tape is the same day's option-trades.
+    filtered = tape_src == "option-trades" and bool(day.get("date")) and day.get("date") == snap.get("target_date")
+
+    def directional_net(key, typ):
+        v = day.get(key)
+        return (v - removed[typ]) if (filtered and v is not None) else v
+
+    def iv_read(d):   # ours: under one vol point = no change
+        ch = (d or {}).get("change")
+        return None if ch is None else ("up" if ch >= IV_MOVE else "down" if ch <= -IV_MOVE else "flat")
+
+    def price_read(f):   # ours: the outer thirds of the spread
+        pos = (f.get("largest_print") or {}).get("price_pos")
+        return None if pos is None else ("ask" if pos >= 2 / 3 else "bid" if pos <= 1 / 3 else "mid")
+
+    largest = [{**pick(f, ["sym", "bucket", "type", "expiry", "strike", "premium", "contracts", "prints", "ask_premium",
+                           "bid_premium", "first_t", "last_t", "open_interest", "largest_print", "structure",
+                           "companions", "follow_on", "truncated"]),
+                "price_read": price_read(f),
+                "iv": {**(f.get("iv") or {}), "read": iv_read(f.get("iv"))},
+                "iv_other_strikes": {**(f.get("iv_other_strikes") or {}), "read": iv_read(f.get("iv_other_strikes"))},
+                "skew": {**(f.get("skew") or {}), "read": iv_read(f.get("skew"))}}
+               for f in data(L, "unconfirmed-prints").get("flows") or []]
+
     out["options"] = {
         "day": pick(day, ["date", "call_premium", "put_premium", "net_call_premium", "net_put_premium", *keys]),
         "prior_4d_avg": prior_avg,
         "day_vs_prior_4d": {k: (day.get(k) / prior_avg[k]) if (day.get(k) and prior_avg.get(k)) else None for k in keys},
+        "directional": {
+            "filtered": filtered,
+            "net_call_premium": directional_net("net_call_premium", "call"),
+            "net_put_premium": directional_net("net_put_premium", "put"),
+            "uw_day": pick(day, ["net_call_premium", "net_put_premium"]),
+            "removed": {"net_call_premium": removed["call"], "net_put_premium": removed["put"]} if filtered else None,
+            "tape_truncated": bool(data(L, "option-trades").get("truncated")),
+            "definition": "UW's full-day net premium (ask-side minus bid-side, every print, at most $2M counted per "
+                          "print) minus the same net, capped the same way, of the tape prints (premium >= $50k) whose "
+                          "direction is unconfirmed (cross, stock-tied, floor, late) or that are multi-leg. "
+                          "filtered = false: no same-day tape, the UW day value is passed through unfiltered",
+        },
+        "unconfirmed": {
+            "source": tape_src,
+            "premium_total": round(sum(unconf_by.values())),
+            "by_bucket": {k: round(unconf_by.get(k, 0.0)) for k in ("cross", "stock", "floor", "late", "other")},
+            "multi_leg_premium": round(multi_total),
+            "top3": [[sym, bucket, round(v[0]), v[1], round(v[2]), round(v[3]), v[4]] for (sym, bucket), v in
+                     sorted(unconf_items.items(), key=lambda kv: -kv[1][0])[:3]],
+            "columns": ["sym", "bucket", "premium", "contracts", "ask_premium", "bid_premium", "open_interest"],
+            "largest": largest,
+            "largest_definition": "the same flows as top3 with the other reads of Olivia's table (2026-12-02). structure "
+                                  "(Strike / Expiry / Size / Timestamp): standalone = no other contract printed with "
+                                  "it, spread = a companion leg in the same expiry, roll = a companion leg in another "
+                                  "expiry. iv (IV change) = median print IV of this strike in the 60 minutes before "
+                                  "the first print and after the last print; iv_other_strikes = the other strikes of "
+                                  "the same expiry and type; skew = out-of-the-money strikes minus the strike nearest spot "
+                                  "(call skew for a call, put skew for a put); read: up / down = moved at least one vol "
+                                  "point (our threshold), flat = less, null = no prints on one side. price_read = where "
+                                  "the largest print traded in the bid-ask spread (ask / bid = outer thirds, ours). "
+                                  "follow_on.read = UW flow alerts after the flow on the same type and same strike (or same expiry "
+                                  "within 10% of the strike): ascending_buy / descending_sell / none (Olivia: 后续订单是不是 ascend buy), "
+                                  "null = no alert data. Opening or closing (OI change) is only known the next morning",
+            "definition": "tape prints (premium >= $50k) whose condition does not show who initiated: cross = "
+                          "single-leg / multi-leg cross, stock = stock-tied, floor = floor trade, late = late report. "
+                          "Not counted in any direction. multi_leg_premium = electronic / auction multi-leg prints, "
+                          "listed apart. source flow-alerts / missing: no per-print conditions, nothing can be listed",
+        },
         "tape_premium_split": {"source": tape_src,
-                               "definition": "option-trades premium >= $50k (fetch filter), futures_floor excluded; "
-                                             "key = type|tenor|side|single-or-multi-leg (UW multi-leg codes). "
+                               "definition": "option-trades premium >= $50k (fetch filter); key = type|tenor|side|group. "
+                                             "group: single = the print's condition shows a side (regular / sweep / "
+                                             "single-leg auction); multi = multi-leg print; unconf = direction "
+                                             "unconfirmed (cross, stock-tied, floor, late). "
                                              "source flow-alerts = UW flow alerts' ask / bid premium (option-trades "
-                                             "only serves the latest session, so past dates fall back to alerts)",
+                                             "only serves the latest session, so past dates fall back to alerts; "
+                                             "alerts only know single / multi)",
                                "premium": {k: round(v) for k, v in sorted(split.items())}},
         "sweeps_le_30d": {k: round(v) for k, v in sorted(sweeps.items())},
         "far_gt_90d_single_top3": {k: [[s, round(v[0]), v[1], v[2]] for s, v in
@@ -424,40 +573,7 @@ def template_inputs(snap, L):
         "far_columns": ["sym", "premium", "contracts", "open_interest"],
     }
 
-    ge = data(L, "greek-exposure")
-    gx = data(L, "gex-levels")
-    ges = data(L, "greek-exposure-strike")
-    strikes = ges.get("strikes") or []
-    near = [[s[0], s[1], s[2], s[3], s[6] if len(s) > 6 else None] for s in strikes
-            if spot and s[0] is not None and spot * 0.8 <= s[0] <= spot * 1.2]
-    below = [s for s in near if s[0] < (spot or 0)]
-    above = [s for s in near if s[0] > (spot or 0)]
-    dex_above = [s for s in strikes if spot and len(s) > 6 and spot < s[0] <= spot * 1.3]
-    neg = [s for s in dex_above if (s[6] or 0) < 0]
-    biggest = max((-s[6] for s in neg), default=0)
-    dense = [s for s in neg if -s[6] >= 0.5 * biggest] if biggest else []
-    first_pos = None
-    if dense:   # above the last still-heavy negative strike, the first clearly positive one (tiny strikes ignored)
-        last_heavy = max(s[0] for s in neg if -s[6] >= 0.25 * biggest)
-        first_pos = next((s[0] for s in dex_above if s[0] > last_heavy and (s[6] or 0) >= 0.1 * biggest), None)
-    out["dealer"] = {
-        "net_gex_series": [pick(x, ["date", "net_gamma", "net_delta"]) for x in (ge.get("series_21d") or [])[-5:]],
-        "gamma_flip": {"oi": (gx.get("latest_oi") or {}).get("gamma_flip"), "vol": (gx.get("latest") or {}).get("gamma_flip")},
-        "walls": {src: pick(gx.get(k) or {}, ["call_wall", "put_wall", "gamma_magnet"])
-                  for src, k in (("oi", "latest_oi"), ("vol", "latest"))},
-        "strikes_spot_pm20pct": {"columns": ["strike", "call_gex", "put_gex", "net_gex", "net_dex"], "rows": near,
-                                 "source": "greek-exposure/strike, open-interest basis"},
-        "put_gamma_nodes_below_spot": [[s[0], s[2]] for s in sorted(below, key=lambda s: s[2] or 0)[:3]],
-        "put_gamma_nodes_above_spot": [[s[0], s[2]] for s in sorted(above, key=lambda s: s[2] or 0)[:2]],
-        "call_gamma_nodes_above_spot": [[s[0], s[1]] for s in sorted(above, key=lambda s: -(s[1] or 0))[:3]],
-        "dex_above_spot": {"dense_negative": [[s[0], s[6]] for s in dense],
-                           "dense_low": min((s[0] for s in dense), default=None),
-                           "dense_high": max((s[0] for s in dense), default=None),
-                           "first_positive_above_dense": first_pos,
-                           "definition": "strikes in (spot, spot*1.3]; dense = net_dex < 0 and at least half of the "
-                                         "most negative one; first_positive = first strike above the last strike "
-                                         "still at <= -25% of the most negative, with net_dex >= +10% of it"},
-    }
+    out["dealer"] = dealer_inputs(L, spot)
 
     iv = {r.get("days"): r.get("volatility") for r in (data(L, "interpolated-iv").get("term") or [])}
     ivrv = data(L, "iv-rv")
@@ -484,7 +600,6 @@ def template_inputs(snap, L):
 def build(snap, tier=None):
     L = snap.get("layers") or {}
     f = Filt(((snap.get("derived") or {}).get("spot") or {}).get("mid"), snap.get("target_date"), tier)
-    ge = data(L, "greek-exposure")
     si = data(L, "short-interest")
     sv = data(L, "short-volume")
     sd = data(L, "short-data")
@@ -496,13 +611,11 @@ def build(snap, tier=None):
         "coverage": snap.get("coverage"), "as_of": snap.get("as_of"),
         "run_log_core": layer_log(L),
         "template_inputs": template_inputs(snap, L),
-        "derived": snap.get("derived"),
+        "derived": {k: v for k, v in (snap.get("derived") or {}).items() if k != "walls_crosscheck"},   # UW walls
         "darkpool_levels": dp_levels(L),
         "darkpool": darkpool(L, f),
         "option_trades": option_trades(L, f),
-        "gex_levels": gex(L),
-        "greek_exposure": {"today": ge.get("today"),
-                           "series_21d": [pick(x, ["date", "net_gamma", "net_delta"]) for x in ge.get("series_21d", [])]},
+        "menthorq": menthorq(L),
         "short_interest": {"latest": si.get("latest"), "lag_days": si.get("lag_days"),
                            "series": [pick(x, ["market_date", "si_float", "days_to_cover", "fee_rate", "short_shares_available"])
                                       for x in si.get("series", [])]},
@@ -602,7 +715,8 @@ def write_market_brief(day):
         market["watchlist_breaker_board"] = {
             "negative": sum(g.get("negative") or 0 for g in groups), "n": sum(g.get("n") or 0 for g in groups),
             "negative_names": [t for g in groups for t in (g.get("negative_names") or [])],
-            "rule": "SHORT_ENGINE §3: board = the watchlist; breaker trips at <= 4 negative-gamma names"}
+            "rule": "SHORT_ENGINE §3: board = the watchlist; breaker trips at <= 4 negative-gamma names",
+            "net_gex_source": "MenthorQ (ZZ 2026-12-03); UW greek-exposure before"}
     with open(os.path.join(day, "market_brief.json"), "w") as f:
         json.dump(rnd(market), f, ensure_ascii=False, separators=(",", ":"))
 
@@ -627,7 +741,7 @@ def cross_row(snap):
     avg = (m1.get("dark_total") / m1.get("days_present")) if m1.get("dark_total") and m1.get("days_present") else None
     bp = ((der.get("block_participation") or {}).get("either") or {}).get("pct_total")
     sc = data(L, "screener")
-    ge = (data(L, "greek-exposure").get("today") or {}).get("net_gamma")
+    ge = (data(L, "menthorq").get("totals") or {}).get("net_gex")   # MenthorQ (ZZ 2026-12-03), not UW's net gamma
     return [snap.get("ticker"), snap.get("group"), sc.get("sector"), oh.get("close"), oh.get("ret_1d"), oh.get("ret_5d"),
             oh.get("ret_21d"), svs[-1].get("short_volume_ratio") if svs else None,
             svs[-2].get("short_volume_ratio") if len(svs) > 1 else None, d1.get("dark_total"), avg,
@@ -636,7 +750,7 @@ def cross_row(snap):
 
 
 CROSS_COLUMNS = ["ticker", "group", "sector", "close", "ret_1d", "ret_5d", "ret_21d", "svr", "svr_prev",
-                 "dp_dark_1d", "dp_dark_1m_avg", "dp_1d_vs_1m_avg", "dp_pct_1d", "block_participation", "net_gamma",
+                 "dp_dark_1d", "dp_dark_1m_avg", "dp_1d_vs_1m_avg", "dp_pct_1d", "block_participation", "net_gex_menthorq",
                  "relative_volume", "iv30"]
 
 

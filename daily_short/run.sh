@@ -1,6 +1,7 @@
 #!/bin/bash
 # Daily post-close short scan, one ticker at a time:
-#   1. market layer once (all tickers, greek-exposure only -> watchlist breaker board, calendar, correlations)
+#   1. market layer once (all tickers, MenthorQ net GEX only -> watchlist breaker board, calendar, correlations;
+#      UW greek-exposure is no longer read: GEX / DEX come from MenthorQ, ZZ 2026-12-03)
 #   2. fetch full data for every ticker, then add the whole-watchlist cross-section to the market brief
 #   3. per ticker: brief -> bare `claude -p` analysis (analyze.py) -> post to Discord as claw-short
 #      exactly what the model reads is kept in analysis_data/<D>/ (market_brief.json + <T>.json)
@@ -18,8 +19,8 @@ HERE=$WS/daily_short
 RUNS=$FETCH/runs
 FINVIZ=/Users/yuwang/.openclaw/workspace-claw-general/finviz/fv_short_interest.py
 export PATH=/Users/yuwang/.nvm/versions/node/v24.16.0/bin:/Users/yuwang/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH
-# every per-ticker layer except greek-exposure: the market pass only needs each name's net gamma
-MARKET_SKIP=darkpool-levels,darkpool,option-trades,gex-levels,short-interest,short-volume,short-data,lit-blocks,ohlc-daily,ohlc-5m,oi-change,option-contracts,oi-per-strike,options-volume,interpolated-iv,option-sentiment,unusualness,options-pulse,multi-leg,flow-per-strike,net-prem-ticks,greek-exposure-strike,offlit-levels,flow-alerts,spot-gex,contract-history,rr-skew,iv-rv
+# every per-ticker layer except menthorq: the market pass only needs each name's net GEX (MenthorQ, ZZ 2026-12-03)
+MARKET_SKIP=darkpool-levels,darkpool,option-trades,gex-levels,greek-exposure,short-interest,short-volume,short-data,lit-blocks,ohlc-daily,ohlc-5m,oi-change,option-contracts,oi-per-strike,options-volume,interpolated-iv,option-sentiment,unusualness,options-pulse,multi-leg,flow-per-strike,net-prem-ticks,greek-exposure-strike,offlit-levels,flow-alerts,spot-gex,contract-history,rr-skew,iv-rv
 
 DRY=0; TICKERS=""; DATE=""
 while [ $# -gt 0 ]; do
@@ -65,7 +66,8 @@ if [ $FRESH -eq 1 ]; then
   for T in ${TICKERS//,/ }; do
     python3 fetch.py --quiet --tickers "$T" --date "$DATE" --out "$RUNS/tickers/$T" > "$LOG/$T.fetch.out" 2>&1
     # src= : the day's dark pool price levels came from the UW site (equal to the API's) via DICloak, or via Zoey's
-    # Chrome when DICloak can't (src=<D>:zoey(...), ZZ 2026-11-30), or the API (ZZ 2026-11-22)
+    # Chrome when DICloak can't (src=<D>:zoey(...), ZZ 2026-11-30), or the API (ZZ 2026-11-22). Empty while the site is
+    # off (uwsf/uwweb.SITE_DISABLED, ZZ 2026-12-02 "用uw api啊"): API only, no src= tag
     echo "$T fetch · $(usage_line "$RUNS/tickers/$T/$DATE/run_log.txt") · $(grep -o 'src=[^ ]*' "$RUNS/tickers/$T/$DATE/run_log.txt" 2>/dev/null | head -1)"
   done
   # Finviz short interest for the 空头闸 line (ZZ 2026-10-17); reads the logged-in DICloak Finviz window.

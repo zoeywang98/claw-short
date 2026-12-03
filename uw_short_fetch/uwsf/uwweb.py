@@ -57,6 +57,9 @@ CHROME_TABS = os.environ.get("UWWEB_CHROME_TABS",
 CHROME_SUPPORT = os.path.expanduser("~/Library/Application Support/Google/Chrome")
 ZOEY = "Zoey"   # the Chrome profile used when DICloak can't (ZZ 2026-11-30)
 BROWSERS = ("dicloak", "zoey")   # tried in this order
+# ZZ 2026-12-02 "用uw api啊" (the Zoey Chrome site had been answering 2 sessions late since 12-01): the site is off.
+# fetch.py takes dark pool price levels from the UW API alone and site_capture.py saves nothing; False turns it back on.
+SITE_DISABLED = True
 NAMES = {"dicloak": "DICloak", "zoey": "Zoey Chrome"}
 STATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".uwweb_state.json")
 CHUNK = 200_000

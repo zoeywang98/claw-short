@@ -74,11 +74,12 @@ def latest_scan_before(D):
 
 
 def pick_oi_rows(oc, brief):
-    """Totals, the largest changes, and every row at the gex wall / flip strikes or on last night's top flow contracts."""
-    gex = brief.get("gex_levels") or {}
-    levels = [v for k in ("latest", "latest_oi") for kk, v in (gex.get(k) or {}).items()
-              if kk in ("call_wall", "put_wall", "gamma_flip", "gamma_magnet") and isinstance(v, (int, float))]
+    """Totals, the largest changes, and every row at MenthorQ's wall / HVL strikes or on last night's top flow contracts."""
+    mq = (brief.get("menthorq") or {}).get("levels") or {}   # MenthorQ, not UW gex-levels (ZZ 2026-12-03)
+    levels = [v for kk, v in mq.items() if kk in ("call_resistance", "put_support", "hvl") and isinstance(v, (int, float))]
     flow_syms = {c.get("sym") for c in ((brief.get("option_trades") or {}).get("aggregates") or {}).get("top_contracts") or []}
+    unconf = ((brief.get("template_inputs") or {}).get("options") or {}).get("unconfirmed") or {}   # Olivia 2026-12-02: OI
+    flow_syms |= {f.get("sym") for f in unconf.get("largest") or []} | {r[0] for r in unconf.get("top3") or [] if r}   # change -> opening / closing
     strikes = sorted({c["strike"] for c in oc["contracts"] if c.get("strike") is not None})
     near = set()
     for lv in levels:  # the listed strike at or just around each level
@@ -95,12 +96,13 @@ def compact_structure(brief):
     ot = (brief.get("option_trades") or {}).get("aggregates") or {}
     dl = (brief.get("darkpool_levels") or {}).get("windows") or {}
     return {
-        "gex_levels": brief.get("gex_levels"),
-        "option_trades": {k: ot.get(k) for k in ("premium_by_type_side", "net_call_premium", "net_put_premium",
+        "menthorq": {k: (brief.get("menthorq") or {}).get(k) for k in ("snapshot_et", "levels", "totals", "net_gex_series", "missing")},
+        "option_trades": {k: ot.get(k) for k in ("basis", "premium_by_type_side", "net_call_premium", "net_put_premium",
                                                  "sweep_count", "flow_iv", "top_contracts")},
+        "unconfirmed": {k: v for k, v in (((brief.get("template_inputs") or {}).get("options") or {}).get("unconfirmed") or {}).items()
+                        if k in ("premium_total", "by_bucket", "top3", "columns", "largest")},
         "price": (brief.get("price") or {}).get("derived"),
         "darkpool_windows": {k: {kk: v.get(kk) for kk in ("from", "to", "poc", "centroid_top8", "dp_pct")} for k, v in dl.items()},
-        "greek_exposure_series": (brief.get("greek_exposure") or {}).get("series_21d"),
     }
 
 
@@ -125,10 +127,11 @@ def fetch_confirmation(client, cal, T, D, cutoff, raw_root):
     cfg = L.Config()
     ctx = L.Ctx(client, T, D, cal, cfg, raw_root, os.path.join(WS, "uw_short_fetch", "cache"),
                 datetime.now(L.NY).date().isoformat(), cutoff)
-    ctx.K = D  # OI / greek exposure for D are known before the open; nothing here reads end-of-day sources
+    ctx.K = D  # OI for D is known before the open; nothing here reads end-of-day sources
+    # no UW greek-exposure: GEX comes from MenthorQ only (ZZ 2026-12-03), whose first snapshot of the day is at 08:00
     res = {name: L.run_layer(name, core, fn, ctx) for name, core, fn in (
         ("oi-change", False, L.layer_oi_change), ("short-data", True, L.layer_short_data),
-        ("ohlc-5m", False, L.layer_ohlc_5m), ("greek-exposure", True, L.layer_greek_exposure))}
+        ("ohlc-5m", False, L.layer_ohlc_5m))}
     return res
 
 
@@ -236,7 +239,6 @@ def main(argv=None):
             "next_day_oi": pick_oi_rows(res["oi-change"].data, brief) if res["oi-change"].ok else {"status": "missing", "reason": res["oi-change"].reason},
             "premarket": premarket(res["ohlc-5m"], prev_close),
             "borrow": res["short-data"].data.get("latest") if res["short-data"].ok else {"status": "missing", "reason": res["short-data"].reason},
-            "greek_exposure_today": res["greek-exposure"].data.get("today") if res["greek-exposure"].ok else {"status": "missing", "reason": res["greek-exposure"].reason},
             "run_log": [r.log_line() for r in res.values()],
         }
         with open(os.path.join(an_dir, f"{T}.json"), "w") as f:
@@ -260,7 +262,7 @@ def main(argv=None):
         new = verdict(r.get("result")) if not r.get("is_error") else f"{L_date[5:]} 收盘 {v[:12]} · ❌ 盘前确认失败"
         lines.append(f"{T}：{new}")   # whole line: the cut used to drop the pre-market part (Olivia 2026-11-23)
     header = (f"**盘前确认 · {D}**（{len(results)} 只的档位都是 {L_date[5:]} 收盘判的，盘前价不改档，今天收盘再判；"
-              f"今早只补次日 OI、今天的 gamma、借券和盘前价。\"⚠ 次日 OI 没确认空头\"只是提示，不改档）\n" + "\n".join(lines))
+              f"今早只补次日 OI、借券和盘前价；GEX 用 MenthorQ，08:00 前没有新数。\"⚠ 次日 OI 没确认空头\"只是提示，不改档）\n" + "\n".join(lines))
     print(header)
     if not a.dry_run:
         problems += post(header)

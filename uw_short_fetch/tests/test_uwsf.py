@@ -242,6 +242,145 @@ class Layers(unittest.TestCase):
         self.assertEqual(agg["bearish_premium"], 60000.0)
         self.assertEqual(agg["net_call_premium"], -60000.0)
 
+    def test_condition_classes(self):
+        from uwsf import conditions as C
+        self.assertEqual([C.cond_class(c) for c in ("auto", "isoi", "slan", "slcn", "mlct", "tlet", "tlft", "slft", "mfsl",
+                                                    "mlet", "mesl", "late", "zzzz", None)],
+                         ["regular", "sweep", "sl_auction", "sl_cross", "ml_cross", "stock", "stock", "floor", "floor",
+                          "multi", "multi", "late", "other", "other"])
+        self.assertEqual(C.cond_class(None, ["cross_trade"]), "sl_cross")      # no code: fall back on UW's flags
+        self.assertEqual(C.cond_class(None, ["futures_floor"]), "floor")
+        self.assertEqual([C.flow_group(c) for c in ("regular", "sweep", "sl_auction", "multi", "sl_cross", "stock", "floor",
+                                                    "late", "other")],
+                         ["single"] * 3 + ["multi"] + ["unconf"] * 5)
+
+    def test_flow_aggregates_leave_unconfirmed_prints_out_of_side_totals(self):
+        """Olivia 2026-12-02: a cross / stock-tied print is direction-unconfirmed, not bullish or bearish money."""
+        def mk(code, typ, side, prem, size=10, sym=None):
+            return L.norm_option_trade({"option_chain_id": sym or ("TEST270115P00100000" if typ == "put" else "TEST270115C00100000"),
+                                        "option_type": typ, "tags": [f"{side}_side"], "upstream_condition_detail": code,
+                                        "report_flags": [], "premium": str(prem), "size": size,
+                                        "executed_at": "2026-09-25T15:00:00Z"}, D)
+        trades = [mk("auto", "put", "ask", 100000), mk("slan", "put", "bid", 30000),      # readable: net put +70k
+                  mk("tlet", "put", "ask", 900000),                                      # stock-tied put at the ask
+                  mk("slcn", "call", "none", 500000), mk("mlet", "call", "ask", 200000),  # cross, multi-leg
+                  mk("isoi", "call", "bid", 60000)]
+        self.assertEqual([t["cond"] for t in trades], ["regular", "sl_auction", "stock", "sl_cross", "multi", "sweep"])
+        agg = L.flow_aggregates(trades)
+        self.assertEqual(agg["net_put_premium"], 70000.0)
+        self.assertEqual(agg["net_call_premium"], -60000.0)
+        self.assertEqual((agg["bearish_premium"], agg["bullish_premium"]), (160000.0, 30000.0))
+        self.assertEqual(agg["directional_prints"], 3)
+        self.assertEqual(agg["all_prints"]["net_put_premium"], 970000.0)
+        self.assertEqual(agg["not_directional"]["net_put_premium"], 900000.0)
+        self.assertEqual({k: v["premium"] for k, v in agg["not_directional"]["by_cond"].items()},
+                         {"stock": 900000.0, "sl_cross": 500000.0, "multi": 200000.0})
+        put = next(c for c in agg["top_contracts"] if c["type"] == "put")
+        self.assertEqual((put["ask_premium"], put["bid_premium"], put["other_premium"], put["other_conds"]),
+                         (100000.0, 30000.0, 900000.0, ["stock"]))
+        self.assertEqual(agg["top_contracts"][0]["sym"], put["sym"])            # ranked with the unconfirmed premium
+        self.assertEqual(agg["not_directional"]["top_prints"][0]["cond"], "stock")
+
+    def _unconf_tape(self):
+        def mk(code, sym, side, prem, size, t):
+            return L.norm_option_trade({"option_chain_id": sym, "tags": [f"{side}_side"], "upstream_condition_detail": code,
+                                        "report_flags": [], "premium": str(prem), "size": size, "executed_at": t}, D)
+        return [mk("slcn", "TEST270617C00320000", "no", 2900000, 1250, "2026-09-25T15:45:26.152000Z"),
+                mk("tlet", "TEST290119P00400000", "ask", 140000, 10, "2026-09-25T14:00:00Z"),
+                mk("tlet", "TEST290119P00400000", "ask", 280000, 20, "2026-09-25T19:00:00Z"),
+                mk("auto", "TEST270617C00320000", "ask", 90000, 40, "2026-09-25T16:00:00Z"),     # readable: not a target
+                mk("mlet", "TEST270617C00300000", "bid", 70000, 30, "2026-09-25T16:00:00Z")]     # multi-leg: not a target
+
+    def test_unconfirmed_targets_group_by_contract_and_bucket(self):
+        g = L.unconfirmed_targets(self._unconf_tape())
+        self.assertEqual([(x["sym"], x["bucket"], x["contracts"], x["prints"]) for x in g],
+                         [("TEST270617C00320000", "cross", 1250, 1), ("TEST290119P00400000", "stock", 30, 2)])
+        self.assertEqual((g[1]["first_t"], g[1]["last_t"], g[1]["largest"]["size"], g[1]["ask_premium"]),
+                         ("2026-09-25T14:00:00Z", "2026-09-25T19:00:00Z", 20, 420000.0))
+
+    def test_flow_structure_standalone_spread_roll(self):
+        cross = L.unconfirmed_targets(self._unconf_tape())[0]
+        near = lambda sym, size, t="2026-09-25T15:45:26.400000Z": {"option_chain_id": sym, "size": size, "premium": "1000",
+                                                                   "executed_at": t, "upstream_condition_detail": "slcn"}
+        self.assertEqual(L.flow_structure(cross, [near("TEST270617C00320000", 1250),          # the print itself
+                                                  near("TEST270617C00340000", 100),           # too small
+                                                  near("TEST270617C00340000", 1250, "2026-09-25T15:45:29Z")])[0],   # too late
+                         "standalone")
+        s, comp = L.flow_structure(cross, [near("TEST270617C00340000", 700), near("TEST270617C00340000", 550)])
+        self.assertEqual((s, comp[0]["contracts"], comp[0]["strike"]), ("spread", 1250, 340.0))
+        self.assertEqual(L.flow_structure(cross, [near("TEST261218C00320000", 1250)])[0], "roll")
+
+    def test_flow_iv_change_before_and_after_the_flow(self):
+        cross = L.unconfirmed_targets(self._unconf_tape())[0]
+        row = lambda k, t, iv: {"option_chain_id": f"TEST270617C{int(k * 1000):08d}", "executed_at": t, "implied_volatility": str(iv)}
+        rows = [row(320, "2026-09-25T15:00:00Z", 0.360), row(320, "2026-09-25T15:30:00Z", 0.362),
+                row(320, "2026-09-25T15:45:26.152000Z", 0.400),                               # the print's own minute: left out
+                row(320, "2026-09-25T16:10:00Z", 0.381),
+                row(300, "2026-09-25T15:10:00Z", 0.370), row(300, "2026-09-25T16:20:00Z", 0.372),
+                row(340, "2026-09-25T15:10:00Z", 0.350),                                      # one side only: not counted
+                row(300, "2026-09-25T13:00:00Z", 0.900)]                                      # outside the hour
+        own, other, skew = L.flow_iv_change(cross, rows, spot=298.0)
+        self.assertAlmostEqual(own["before"], 0.361)
+        self.assertAlmostEqual(own["change"], 0.020)
+        self.assertEqual((own["n_before"], own["n_after"], other["strikes"]), (2, 1, 1))
+        self.assertAlmostEqual(other["change"], 0.002)
+        # call skew = out-of-the-money calls (320) minus the strike nearest spot (300): -0.009 before, +0.009 after
+        self.assertEqual((skew["atm_strike"], skew["wing_strikes"]), (300.0, 1))
+        self.assertAlmostEqual(skew["change"], 0.018)
+        self.assertIsNone(L.flow_iv_change(cross, rows)[2]["change"])                         # no spot: no skew
+        own, other, skew = L.flow_iv_change(cross, rows[:2], spot=298.0)
+        self.assertEqual((own["change"], other["change"], other["strikes"], skew["change"]), (None, None, 0, None))
+
+    def test_follow_on_orders_ascending_buy(self):
+        """Olivia 2026-12-02: 后续订单是不是 ascend buy."""
+        cross = L.unconfirmed_targets(self._unconf_tape())[0]
+        al = lambda t, rule, ask, bid, strike=320.0, expiry="2027-06-17", typ="call": {
+            "t": t, "rule": rule, "ask_premium": ask, "bid_premium": bid, "total_premium": ask + bid, "size": 100,
+            "type": typ, "strike": strike, "expiry": expiry}
+        alerts = [al("2026-09-25T15:00:00Z", "RepeatedHitsAscendingFill", 9e5, 0),            # before the cross
+                  al("2026-09-25T16:00:00Z", "RepeatedHitsAscendingFill", 3e5, 1e5),
+                  al("2026-09-25T16:30:00Z", "RepeatedHitsAscendingFill", 1e5, 2e5),            # ascending but sold: not a buy
+                  al("2026-09-25T17:00:00Z", "RepeatedHitsAscendingFill", 5e5, 0, strike=400.0, expiry="2026-12-18"),   # another strike and expiry
+                  al("2026-09-25T17:00:00Z", "RepeatedHitsAscendingFill", 5e5, 0, typ="put"),
+                  al("2026-09-25T18:00:00Z", "RepeatedHits", 0, 2e4, expiry="2026-12-18"),
+                  al("2026-09-25T18:10:00Z", "RepeatedHitsAscendingFill", 8e5, 0, strike=370.0),   # same expiry, strike 16% away
+                  al("2026-09-25T18:20:00Z", "RepeatedHits", 1e4, 0, strike=340.0)]             # same expiry, strike 6% away
+        f = L.follow_on_orders(cross, alerts)
+        self.assertEqual((f["alerts"], f["ascending_buy"]["alerts"], f["descending_sell"]["alerts"], f["read"]), (4, 1, 0, "ascending_buy"))
+        self.assertEqual(L.follow_on_orders(cross, alerts[:1] + alerts[5:])["read"], "none")
+        f = L.follow_on_orders(cross, [al("2026-09-25T16:00:00Z", "RepeatedHitsDescendingFill", 0, 4e5)])
+        self.assertEqual(f["read"], "descending_sell")
+        self.assertIsNone(L.follow_on_orders(cross, None))
+
+    def test_layer_unconfirmed_prints(self):
+        def router(path, p):
+            if "expiry_dates[]" in p:
+                self.assertEqual((p["expiry_dates[]"], p["type"]), ("2027-06-17", "call"))
+                return {"data": [{"id": 1, "option_chain_id": "TEST270617C00320000", "executed_at": "2026-09-25T15:20:00Z", "implied_volatility": "0.36"},
+                                 {"id": 2, "option_chain_id": "TEST270617C00320000", "executed_at": "2026-09-25T16:00:00Z", "implied_volatility": "0.39"}]}
+            return {"data": [{"option_chain_id": "TEST270917C00320000", "size": 1250, "premium": "1", "executed_at": "2026-09-25T15:45:26.152000Z"},
+                             {"option_chain_id": "TEST270617C00320000", "size": 1250, "price": "23.25", "nbbo_bid": "22.65", "nbbo_ask": "23.40",
+                              "underlying_price": "291.97", "executed_at": "2026-09-25T15:45:26.152000Z"}]}
+        ctx, client = make_ctx(router, unconfirmed_flows=1)
+        tape = self._unconf_tape()
+        tape[0]["price"] = 23.25
+        ot = L.LayerResult(ok=True, data={"trades": tape})
+        fa = L.LayerResult(ok=True, data={"alerts": [{"t": "2026-09-25T16:00:00Z", "rule": "RepeatedHitsAscendingFill", "ask_premium": 3e5,
+                                                      "bid_premium": 0.0, "total_premium": 3e5, "size": 200, "type": "call",
+                                                      "strike": 320.0, "expiry": "2026-12-18"}]})
+        r = L.layer_unconfirmed_prints(ctx, ot, fa)
+        self.assertTrue(r.ok)
+        f = r.data["flows"][0]
+        self.assertEqual((f["sym"], f["bucket"], f["structure"], f["largest_print"]["size"]), ("TEST270617C00320000", "cross", "roll", 1250))
+        self.assertAlmostEqual(f["iv"]["change"], 0.03)
+        self.assertAlmostEqual(f["largest_print"]["price_pos"], 0.8)
+        self.assertEqual((f["follow_on"]["read"], f["largest_print"]["underlying_price"]), ("ascending_buy", 291.97))
+        self.assertIsNone(L.layer_unconfirmed_prints(ctx, ot).data["flows"][0]["follow_on"])   # no alert layer: unknown
+        self.assertEqual(len(client.calls), 4)
+        self.assertFalse(L.layer_unconfirmed_prints(ctx, None).ok)
+        none = L.layer_unconfirmed_prints(ctx, L.LayerResult(ok=True, data={"trades": self._unconf_tape()[3:]}))
+        self.assertEqual((none.ok, none.data["flows"]), (True, []))
+
     def test_option_trades_only_latest_day(self):
         ctx, _ = make_ctx(lambda path, p: {"data": []}, D="2026-09-24")
         r = L.layer_option_trades(ctx)
@@ -960,6 +1099,102 @@ class ZoeyChrome(unittest.TestCase):
         self.assertEqual([(i["date"], i["via"]) for i in items], [("2026-09-21", "zoey")])
         both = items + [dpalert.item("BBB", "day", "2026-09-21", r.data["source_check"]["days"]["2026-09-21"]["compare"])]
         self.assertIn("暗池价位 DICloak / Zoey Chrome 和 API 不一致", dpalert.message(both, "11/30 20:31"))
+
+
+class BriefDirectional(unittest.TestCase):
+    """template_inputs.options.directional: what is taken out of UW's day net premium is capped the way UW caps it."""
+
+    def test_removed_prints_are_capped_at_uw_cap(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        import brief
+        tr = lambda typ, side, prem, cond, code: {"type": typ, "dte": 20, "side": side, "premium": prem, "cond": cond,
+                                                  "code": code, "sweep": False, "sym": "X", "size": 10, "open_interest": 5}
+        layers = {
+            # UW's day figure already holds the $58M floor put as -$2M (its cap) plus the regular +$0.3M and others
+            "options-volume": {"data": {"series": [{"date": "2026-12-02", "net_put_premium": -1_000_000.0,
+                                                    "net_call_premium": 500_000.0}]}},
+            "option-trades": {"data": {"trades": [tr("put", "bid", 58_000_000.0, "floor", "slft"),
+                                                  tr("put", "ask", 300_000.0, "regular", "auto"),
+                                                  tr("call", "ask", 700_000.0, "sl_cross", "slcn")]}},
+        }
+        d = brief.template_inputs({"target_date": "2026-12-02", "derived": {}}, layers)["options"]["directional"]
+        self.assertTrue(d["filtered"])
+        self.assertEqual(d["removed"]["net_put_premium"], -brief.UW_NET_PREMIUM_CAP)     # not -58M
+        self.assertEqual(d["net_put_premium"], 1_000_000.0)                              # -1M - (-2M)
+        self.assertEqual(d["removed"]["net_call_premium"], 700_000.0)                    # under the cap: unchanged
+        self.assertEqual(d["net_call_premium"], -200_000.0)
+
+
+class MenthorQSource(unittest.TestCase):
+    """ZZ 2026-12-03 "以后gex dex vex用menthorq取的，不要用uw api的": dealer inputs from MenthorQ, no UW fallback."""
+    RAW = {
+        "matrix": {"timestamp": "2026-12-02T21:00:00", "spot_price": 100.0,
+                   "totals": {"net_gex": 20.0, "abs_gex": 100.0, "net_dex": 5.0, "abs_dex": 50.0, "net_vex": None}},
+        "levels": {"hvl": 95.0, "call_resistance": 110.0, "put_support": 90.0, "gex_1": 100.0},
+        "strikes": {"strikes": [
+            {"strike_price": 60.0, "net_gex": -1.0, "abs_gex": 1.0, "net_dex": -1.0},          # outside +/-30%: dropped
+            {"strike_price": 90.0, "net_gex": -8.0, "abs_gex": 12.0, "net_dex": -2.0},         # call 2, put -10
+            {"strike_price": 95.0, "net_gex": -2.0, "abs_gex": 6.0, "net_dex": 1.0},           # call 2, put -4
+            {"strike_price": 105.0, "net_gex": 4.0, "abs_gex": 8.0, "net_dex": -10.0},         # call 6, put -2
+            {"strike_price": 110.0, "net_gex": 9.0, "abs_gex": 11.0, "net_dex": -6.0},         # call 10, put -1
+            {"strike_price": 115.0, "net_gex": 1.0, "abs_gex": 1.0, "net_dex": -2.0},
+            {"strike_price": 120.0, "net_gex": 1.0, "abs_gex": 1.0, "net_dex": 3.0}]},
+        "series": {"data": [{"date": "2026-12-02", "metrics": {"net_gex": 20.0, "net_dex": 5.0}},
+                            {"date": "2026-12-01", "metrics": {"net_gex": -3.0, "net_dex": 1.0}}]},
+    }
+
+    def parsed(self, freq="eod"):
+        from uwsf import menthorq as MQ
+        return MQ.parse(self.RAW, "2026-12-02", freq, MQ.et_of(self.RAW["matrix"]["timestamp"]))
+
+    def test_parse(self):
+        from uwsf import menthorq as MQ
+        self.assertEqual(MQ.et_of("2026-12-02T21:00:00").strftime("%Y-%m-%d %H:%M"), "2026-12-02 16:00")
+        p = self.parsed()
+        self.assertEqual(p["snapshot_et"], "2026-12-02 16:00")
+        self.assertEqual([r[0] for r in p["strikes"]["rows"]], [90.0, 95.0, 105.0, 110.0, 115.0, 120.0])
+        self.assertEqual((p["totals"]["call_gex"], p["totals"]["put_gex"]), (60.0, -40.0))
+        self.assertEqual([r["date"] for r in p["net_gex_series"]], ["2026-12-01", "2026-12-02"])
+        self.assertEqual(p["levels"]["hvl"], 95.0)
+
+    def test_intraday_row_replaces_d(self):
+        p = self.parsed("intraday")
+        self.assertEqual(p["net_gex_series"][-1], {"date": "2026-12-02", "net_gex": 20.0, "net_dex": 5.0, "intraday": "16:00"})
+        self.assertEqual(len(p["net_gex_series"]), 2)
+
+    def test_dealer_inputs(self):
+        import brief
+        layers = {"menthorq": {"status": "RAN", "data": self.parsed()}}
+        d = brief.dealer_inputs(layers, 100.0)
+        self.assertEqual(d["gamma_flip"]["hvl"], 95.0)
+        self.assertEqual(d["walls"]["call_resistance"], 110.0)
+        self.assertEqual(d["put_gamma_nodes_below_spot"][0], [90.0, -10.0])
+        self.assertEqual(d["call_gamma_nodes_above_spot"][0], [110.0, 10.0])
+        self.assertEqual((d["dex_above_spot"]["dense_low"], d["dex_above_spot"]["dense_high"]), (105.0, 110.0))
+        self.assertEqual(d["dex_above_spot"]["first_positive_above_dense"], 120.0)
+        self.assertEqual(d["net_gex_series"][-1]["net_gex"], 20.0)
+
+    def test_missing_has_no_fallback(self):
+        import brief
+        layers = {"menthorq": {"status": "FAIL", "reason": "MenthorQ: no DICloak profile is open"},
+                  "greek-exposure": {"status": "RAN", "data": {"today": {"net_gamma": -5.0}}}}
+        d = brief.dealer_inputs(layers, 100.0)
+        self.assertIn("DICloak", d["missing"])
+        self.assertEqual(d["net_gex_series"], [])
+        self.assertIsNone(d["gamma_flip"]["hvl"])
+        self.assertEqual(brief.menthorq(layers), {"missing": "MenthorQ: no DICloak profile is open"})
+
+    def test_layer_refuses_point_in_time(self):
+        from datetime import datetime, timezone
+        ctx = make_ctx(lambda p, q: {}, cutoff=datetime(2026, 9, 25, 15, 0, tzinfo=timezone.utc))[0]
+        r = L.layer_menthorq(ctx)
+        self.assertFalse(r.ok)
+        self.assertIn("point-in-time", r.reason)
+
+    def test_core_layers(self):
+        self.assertIn("menthorq", L.CORE_LAYERS)
+        self.assertNotIn("greek-exposure", L.CORE_LAYERS)
+        self.assertNotIn("gex-levels", L.CORE_LAYERS)
 
 
 if __name__ == "__main__":

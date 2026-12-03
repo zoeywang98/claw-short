@@ -33,13 +33,16 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from .client import UWError
+from .conditions import REPORT_BUCKET, cond_class, flow_group, is_directional
 
 NY = ZoneInfo("America/New_York")
 PAGE = 500
 
+# ZZ 2026-12-03 "以后gex dex vex用menthorq取的，不要用uw api的": menthorq replaced gex-levels + greek-exposure (still
+# fetched as supplemental layers; nothing in the brief reads them)
 CORE_LAYERS = [
-    "darkpool-levels", "darkpool", "option-trades", "gex-levels",
-    "greek-exposure", "short-interest", "short-volume", "short-data",
+    "darkpool-levels", "darkpool", "option-trades", "menthorq",
+    "short-interest", "short-volume", "short-data",
 ]
 
 SECTOR_ETF = {
@@ -286,6 +289,7 @@ class Config:
     multileg_min_size: int = 50
     max_pages: int = 20
     contract_history: int = 8
+    unconfirmed_flows: int = 3    # largest direction-unconfirmed flows that get the companion / IV checks
     thin_strikes: int = 45       # SHORT_ENGINE §8.2: THIN chain = nstrk < 45
     use_cache: bool = True
 
@@ -813,7 +817,7 @@ def norm_option_trade(r: Dict[str, Any], D: str) -> Dict[str, Any]:
         "side": side, "side_src": side_src,
         "sentiment": next((t for t in (r.get("tags") or []) if t in ("bullish", "bearish", "neutral")), None),
         "sweep": ("intermarket_sweep" in flags) or code == "isoi",
-        "code": code, "report_flags": flags,
+        "code": code, "report_flags": flags, "cond": cond_class(code, flags),
         "size": inum(r.get("size")) or 0, "price": num(r.get("price")), "premium": num(r.get("premium")) or 0.0,
         "contract_volume": vol, "open_interest": oi,
         "vol_gt_oi": (vol is not None and oi is not None and vol > oi),
@@ -840,10 +844,9 @@ def flow_iv(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
     return out
 
 
-def flow_aggregates(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _flow_sums(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
     prem: Dict[str, float] = defaultdict(float)
     cnt: Dict[str, int] = defaultdict(int)
-    by_contract: Dict[str, Dict[str, Any]] = {}
     for t in trades:
         k = f"{t['type']}_{t['side']}"
         prem[k] += t["premium"]
@@ -851,27 +854,77 @@ def flow_aggregates(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
         if t["sweep"]:
             prem[k + "_sweep"] += t["premium"]
             cnt[k + "_sweep"] += t["size"]
-        c = by_contract.setdefault(t["sym"], {"sym": t["sym"], "type": t["type"], "strike": t["strike"], "expiry": t["expiry"],
-                                               "ask_premium": 0.0, "bid_premium": 0.0, "ask_contracts": 0, "bid_contracts": 0,
-                                               "sweeps": 0, "trades": 0, "open_interest": t["open_interest"]})
-        c["trades"] += 1
-        c["sweeps"] += int(t["sweep"])
-        if t["side"] in ("ask", "bid"):
-            c[f"{t['side']}_premium"] += t["premium"]
-            c[f"{t['side']}_contracts"] += t["size"]
     g = lambda k: prem.get(k, 0.0)
-    mism = [t for t in trades if t["strike_mismatch"]]
     return {
         "premium_by_type_side": dict(prem), "contracts_by_type_side": dict(cnt),
         "net_call_premium": g("call_ask") - g("call_bid"),
         "net_put_premium": g("put_ask") - g("put_bid"),
         "bullish_premium": g("call_ask") + g("put_bid"),
         "bearish_premium": g("call_bid") + g("put_ask"),
+        "prints": len(trades),
+    }
+
+
+def _trade_cond(t: Dict[str, Any]) -> str:
+    return t.get("cond") or cond_class(t.get("code"), t.get("report_flags"))
+
+
+def flow_aggregates(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Side totals of the tape. Olivia 2026-12-02: a cross / stock-tied / floor / late print does not show who
+    initiated ("方向未确认的资金流") and a multi-leg print needs the whole strategy, so the top-level side totals
+    count only the prints whose condition can be read from ask / bid (uwsf/conditions.py). Every print is still in
+    `all_prints`; the ones left out are in `not_directional`."""
+    directional = [t for t in trades if is_directional(_trade_cond(t))]
+    rest = [t for t in trades if not is_directional(_trade_cond(t))]
+    by_contract: Dict[str, Dict[str, Any]] = {}
+    for t in trades:
+        c = by_contract.setdefault(t["sym"], {"sym": t["sym"], "type": t["type"], "strike": t["strike"], "expiry": t["expiry"],
+                                               "ask_premium": 0.0, "bid_premium": 0.0, "ask_contracts": 0, "bid_contracts": 0,
+                                               "other_premium": 0.0, "other_contracts": 0, "other_conds": [],
+                                               "sweeps": 0, "trades": 0, "open_interest": t["open_interest"]})
+        c["trades"] += 1
+        c["sweeps"] += int(t["sweep"])
+        cond = _trade_cond(t)
+        if not is_directional(cond):
+            c["other_premium"] += t["premium"]
+            c["other_contracts"] += t["size"]
+            if cond not in c["other_conds"]:
+                c["other_conds"].append(cond)
+        elif t["side"] in ("ask", "bid"):
+            c[f"{t['side']}_premium"] += t["premium"]
+            c[f"{t['side']}_contracts"] += t["size"]
+    by_cond: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for t in rest:
+        b = by_cond[_trade_cond(t)]
+        b["premium"] += t["premium"]
+        b["prints"] += 1
+        b[f"{t['type']}_{t['side']}"] += t["premium"]
+    top_rest = [{k: t.get(k) for k in ("t", "sym", "type", "expiry", "strike", "side", "code", "size", "price", "premium",
+                                       "open_interest")} | {"cond": _trade_cond(t)}
+                for t in sorted(rest, key=lambda t: -t["premium"])[:10]]
+    mism = [t for t in trades if t["strike_mismatch"]]
+    d = _flow_sums(directional)
+    return {
+        "basis": "premium_by_type_side, contracts_by_type_side, net_*_premium, bullish / bearish_premium and the ask / bid "
+                 "columns of top_contracts count only prints whose condition shows a side (cond regular / sweep / "
+                 "sl_auction). Cross, stock-tied, floor, late and multi-leg prints are direction-unconfirmed: they are in "
+                 "not_directional and in top_contracts.other_premium, never in a side total (Olivia 2026-12-02)",
+        "premium_by_type_side": d["premium_by_type_side"], "contracts_by_type_side": d["contracts_by_type_side"],
+        "net_call_premium": d["net_call_premium"],
+        "net_put_premium": d["net_put_premium"],
+        "bullish_premium": d["bullish_premium"],
+        "bearish_premium": d["bearish_premium"],
+        "directional_prints": d["prints"],
+        "all_prints": _flow_sums(trades),
+        "not_directional": {**_flow_sums(rest),
+                            "by_cond": {k: dict(v) for k, v in sorted(by_cond.items(), key=lambda kv: -kv[1]["premium"])},
+                            "top_prints": top_rest},
         "sweep_count": sum(1 for t in trades if t["sweep"]),
         "vol_gt_oi_count": sum(1 for t in trades if t["vol_gt_oi"]),
         "strike_mismatch_count": len(mism),
         "strike_mismatch_examples": [{"sym": t["sym"], "strike_field": t["strike_field"], "strike_occ": t["strike"]} for t in mism[:5]],
-        "top_contracts": sorted(by_contract.values(), key=lambda c: -(c["ask_premium"] + c["bid_premium"]))[:40],
+        "top_contracts": sorted(by_contract.values(),
+                                key=lambda c: -(c["ask_premium"] + c["bid_premium"] + c["other_premium"]))[:40],
         "flow_iv": flow_iv(trades),
         "flow_iv_definition": "premium-weighted print IV per type; ask = ask-side prints; prints in this tape only "
                               "(premium >= min_premium); 0DTE, cross_trade and futures_floor prints excluded",
@@ -903,6 +956,222 @@ def layer_option_trades(ctx: Ctx) -> LayerResult:
                            "min_premium": ctx.cfg.flow_min_premium, "truncated": truncated,
                            "aggregates": agg, "trades": trades,
                            "note": "strike = parsed from OCC symbol; walls come from gex-levels only"})
+
+
+# --------------------------------------------------------------------------- unconfirmed prints (phase B)
+# Olivia 2026-12-02, how to read a print whose direction is unconfirmed (her table):
+#   OI Change -> Opening / Closing                         (next morning: premarket confirm)
+#   Bid-Ask + Trade Conditions -> Aggressor Direction       (uwsf/conditions.py)
+#   IV Change + Skew Change -> Volatility Demand / Supply   (iv / iv_other_strikes below)
+#   Strike, Expiry, Size, Timestamp -> Spread / Roll / Standalone   (structure / companions below)
+# and her sentence the same day: "不单单看次日OI,还需要看IV,和call skew，以及后续订单是不是acend buy。" (skew / follow_on below)
+# The numbers below are ours, she gave none.
+UNCONF_IV_WINDOW_MIN = 60       # IV in the hour before the flow's first print against the hour after its last print
+UNCONF_COMPANION_SECONDS = 1.0  # a companion leg printed within one second of the largest print ...
+UNCONF_COMPANION_SHARE = 0.5    # ... in another contract, for at least half its size
+UNCONF_IV_PAGES = 6
+UNCONF_FOLLOW_STRIKE_BAND = 0.10  # follow-on orders in the same expiry count when the strike is within 10% of the flow's
+
+
+def _median(xs: List[float]) -> Optional[float]:
+    xs = sorted(xs)
+    n = len(xs)
+    return None if not n else (xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2)
+
+
+def _iso_us(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def unconfirmed_targets(trades: List[Dict[str, Any]], top: int = 3) -> List[Dict[str, Any]]:
+    """The largest direction-unconfirmed flows of the tape: prints grouped by contract and report bucket
+    (cross / stock / floor / late / other), ranked by premium. `largest` = the biggest single print of the group."""
+    groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for t in trades:
+        cond = _trade_cond(t)
+        if flow_group(cond) != "unconf" or not t.get("t") or not t.get("sym"):
+            continue
+        bucket = REPORT_BUCKET.get(cond, "other")
+        g = groups.setdefault((t["sym"], bucket), {
+            "sym": t["sym"], "bucket": bucket, "type": t["type"], "expiry": t["expiry"], "strike": t["strike"],
+            "premium": 0.0, "contracts": 0, "prints": 0, "ask_premium": 0.0, "bid_premium": 0.0,
+            "first_t": t["t"], "last_t": t["t"], "open_interest": t.get("open_interest"), "largest": t})
+        g["premium"] += t["premium"]
+        g["contracts"] += t["size"]
+        g["prints"] += 1
+        if t["side"] in ("ask", "bid"):
+            g[f"{t['side']}_premium"] += t["premium"]
+        g["first_t"], g["last_t"] = min(g["first_t"], t["t"]), max(g["last_t"], t["t"])
+        if t["size"] > g["largest"]["size"]:
+            g["largest"] = t
+    return sorted(groups.values(), key=lambda g: -g["premium"])[:top]
+
+
+def flow_structure(target: Dict[str, Any], near_rows: List[Dict[str, Any]], known: Callable[[Any], bool] = lambda ts: True
+                   ) -> Tuple[str, List[Dict[str, Any]]]:
+    """Spread / Roll / Standalone from the prints around the target's largest print: a companion is another contract
+    that printed within UNCONF_COMPANION_SECONDS of it for at least UNCONF_COMPANION_SHARE of its size.
+    No companion -> standalone; a companion in another expiry -> roll; otherwise -> spread."""
+    big = target["largest"]
+    ts = parse_ts(big["t"])
+    comp: Dict[str, Dict[str, Any]] = {}
+    for r in near_rows:
+        sym, dt_ = r.get("option_chain_id"), parse_ts(r.get("executed_at"))
+        if (not sym or sym == target["sym"] or dt_ is None or ts is None or not known(r.get("executed_at"))
+                or abs((dt_ - ts).total_seconds()) > UNCONF_COMPANION_SECONDS):
+            continue
+        occ = parse_occ(sym) or {}
+        c = comp.setdefault(sym, {"sym": sym, "type": occ.get("type"), "expiry": occ.get("expiry"), "strike": occ.get("strike"),
+                                  "contracts": 0, "premium": 0.0, "codes": []})
+        c["contracts"] += inum(r.get("size")) or 0
+        c["premium"] += num(r.get("premium")) or 0.0
+        code = r.get("upstream_condition_detail")
+        if code and code not in c["codes"]:
+            c["codes"].append(code)
+    keep = sorted((c for c in comp.values() if c["contracts"] >= UNCONF_COMPANION_SHARE * big["size"]),
+                  key=lambda c: -c["contracts"])[:4]
+    if not keep:
+        return "standalone", []
+    return ("roll" if any(c["expiry"] and c["expiry"] != target["expiry"] for c in keep) else "spread"), keep
+
+
+def flow_iv_change(target: Dict[str, Any], rows: List[Dict[str, Any]], known: Callable[[Any], bool] = lambda ts: True,
+                   spot: Optional[float] = None) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """IV before / after the flow from the prints of the same expiry and option type: `before` = the window ending
+    one minute before the flow's first print, `after` = the window starting one minute after its last print. Returns
+    (this strike, the other strikes, skew): per strike the median print IV on each side; other strikes = median of the
+    per-strike changes over the strikes that printed on both sides; skew (call skew for a call, put skew for a put) =
+    median IV of the out-of-the-money strikes minus the IV of the strike nearest `spot`, before and after."""
+    t0, t1 = parse_ts(target["first_t"]), parse_ts(target["last_t"])
+    w, gap = timedelta(minutes=UNCONF_IV_WINDOW_MIN), timedelta(minutes=1)
+    before: Dict[float, List[float]] = defaultdict(list)
+    after: Dict[float, List[float]] = defaultdict(list)
+    for r in rows:
+        dt_, iv = parse_ts(r.get("executed_at")), num(r.get("implied_volatility"))
+        k = (parse_occ(r.get("option_chain_id")) or {}).get("strike")
+        if dt_ is None or t0 is None or t1 is None or iv is None or k is None or not known(r.get("executed_at")):
+            continue
+        if t0 - w <= dt_ < t0 - gap:
+            before[k].append(iv)
+        elif t1 + gap < dt_ <= t1 + w:
+            after[k].append(iv)
+    k0 = target["strike"]
+    b, a = _median(before.get(k0, [])), _median(after.get(k0, []))
+    own = {"before": b, "after": a, "change": (a - b) if (a is not None and b is not None) else None,
+           "n_before": len(before.get(k0, [])), "n_after": len(after.get(k0, []))}
+    both = [k for k in before if k != k0 and k in after]
+    diffs = [_median(after[k]) - _median(before[k]) for k in both]
+    other = {"strikes": len(both), "change": _median(diffs),
+             "before": _median([_median(before[k]) for k in both]), "after": _median([_median(after[k]) for k in both])}
+    skew: Dict[str, Any] = {"atm_strike": None, "wing_strikes": 0, "before": None, "after": None, "change": None}
+    both_all = [k for k in before if k in after]
+    if spot and both_all:
+        atm = min(both_all, key=lambda k: abs(k - spot))
+        wing = [k for k in both_all if (k > atm if target["type"] == "call" else k < atm)]
+        if wing:
+            sb = _median([_median(before[k]) for k in wing]) - _median(before[atm])
+            sa = _median([_median(after[k]) for k in wing]) - _median(after[atm])
+            skew = {"atm_strike": atm, "wing_strikes": len(wing), "before": sb, "after": sa, "change": sa - sb}
+    return own, other, skew
+
+
+def follow_on_orders(target: Dict[str, Any], alerts: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """Olivia: "后续订单是不是acend buy". UW flow alerts created after the flow's last print on the same option type
+    and either the same strike (any expiry) or the same expiry with a strike within UNCONF_FOLLOW_STRIKE_BAND.
+    ascending_buy = RepeatedHitsAscendingFill alerts with more ask-side than bid-side
+    premium; descending_sell = RepeatedHitsDescendingFill alerts with more bid-side premium. None = no alert data."""
+    if alerts is None:
+        return None
+    t1 = parse_ts(target["last_t"])
+    sel = []
+    for a in alerts:
+        at = parse_ts(a.get("t"))
+        if (at is None or t1 is None or at <= t1 or a.get("type") != target["type"]
+                or a.get("strike") is None or not target.get("strike")):
+            continue
+        near = abs(a["strike"] - target["strike"]) <= UNCONF_FOLLOW_STRIKE_BAND * target["strike"]
+        if not (a["strike"] == target["strike"] or (a.get("expiry") == target["expiry"] and near)):
+            continue
+        sel.append(a)
+
+    def pack(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return {"alerts": len(rows), "premium": sum(a.get("total_premium") or 0.0 for a in rows),
+                "contracts": sum(a.get("size") or 0 for a in rows)}
+    asc = [a for a in sel if "Ascending" in (a.get("rule") or "") and (a.get("ask_premium") or 0) > (a.get("bid_premium") or 0)]
+    desc = [a for a in sel if "Descending" in (a.get("rule") or "") and (a.get("bid_premium") or 0) > (a.get("ask_premium") or 0)]
+    pa, pd = pack(asc), pack(desc)
+    read = "ascending_buy" if (asc and pa["premium"] > pd["premium"]) else "descending_sell" if (desc and pd["premium"] > pa["premium"]) else "none"
+    return {"alerts": len(sel), "ascending_buy": pa, "descending_sell": pd, "read": read,
+            "ask_premium": sum(a.get("ask_premium") or 0.0 for a in sel), "bid_premium": sum(a.get("bid_premium") or 0.0 for a in sel)}
+
+
+def layer_unconfirmed_prints(ctx: Ctx, ot: Optional[LayerResult], fa: Optional[LayerResult] = None) -> LayerResult:
+    """Companion legs, price location, IV and skew change and follow-on orders for the largest direction-unconfirmed
+    flows of the tape (Olivia 2026-12-02)."""
+    if not (ot and ot.ok):
+        return FAIL("needs option-trades")
+    alerts = (fa.data or {}).get("alerts") if (fa and fa.ok) else None
+    targets = unconfirmed_targets((ot.data or {}).get("trades") or [], ctx.cfg.unconfirmed_flows)
+    flows: List[Dict[str, Any]] = []
+    notes: List[str] = []
+    w = timedelta(minutes=UNCONF_IV_WINDOW_MIN)
+    for i, g in enumerate(targets):
+        big_ts = parse_ts(g["largest"]["t"])
+        near = rows_of(ctx.get(f"unconf_{i + 1}_near", "/api/option-trades", {
+            "ticker_symbol": ctx.T, "min_premium": 0, "limit": PAGE,
+            "newer_than": _iso_us(big_ts - timedelta(seconds=2)), "older_than": _iso_us(big_ts + timedelta(seconds=2))}))
+        structure, companions = flow_structure(g, near, ctx.known)
+        big0 = g["largest"]
+        me = next((r for r in near if r.get("option_chain_id") == g["sym"] and inum(r.get("size")) == big0["size"]
+                   and parse_ts(r.get("executed_at")) == big_ts), None) or {}
+        bid, ask, px = num(me.get("nbbo_bid")), num(me.get("nbbo_ask")), big0.get("price")
+        price_pos = ((px - bid) / (ask - bid)) if (px is not None and bid is not None and ask is not None and ask > bid) else None
+        spot = num(me.get("underlying_price")) or big0.get("underlying_price_unreliable")
+        lo, older = _iso_us(parse_ts(g["first_t"]) - w), _iso_us(parse_ts(g["last_t"]) + w)
+        seen: Dict[Any, Dict[str, Any]] = {}
+        truncated = True
+        for page in range(UNCONF_IV_PAGES):
+            rows = rows_of(ctx.get(f"unconf_{i + 1}_iv_p{page + 1}", "/api/option-trades", {
+                "ticker_symbol": ctx.T, "expiry_dates[]": g["expiry"], "type": g["type"], "min_premium": 0, "limit": PAGE,
+                "newer_than": lo, "older_than": older}))
+            new = 0
+            for r in rows:
+                k = r.get("id") or (r.get("executed_at"), r.get("option_chain_id"), r.get("size"), r.get("price"))
+                if k not in seen:
+                    seen[k] = r
+                    new += 1
+            stamps = [r.get("executed_at") for r in rows if r.get("executed_at")]
+            if len(rows) < PAGE or not new or not stamps:
+                truncated = False
+                break
+            older = min(stamps)
+        own, other, skew = flow_iv_change(g, list(seen.values()), ctx.known, spot)
+        if truncated or len(near) >= PAGE:
+            notes.append(f"{g['sym']}: window not fully read (page limit)")
+        big = g["largest"]
+        flows.append({**{k: v for k, v in g.items() if k != "largest"},
+                      "largest_print": {**{k: big.get(k) for k in ("t", "size", "price", "premium", "side", "code", "iv")},
+                                        "nbbo_bid": bid, "nbbo_ask": ask, "price_pos": price_pos, "underlying_price": spot},
+                      "structure": structure, "companions": companions,
+                      "iv": own, "iv_other_strikes": other, "skew": skew, "follow_on": follow_on_orders(g, alerts),
+                      "truncated": truncated or len(near) >= PAGE})
+    return LayerResult(ok=True, as_of=(flows[0]["last_t"] if flows else ctx.D), rows=len(flows),
+                       extra="none" if not flows else " ".join(f"{f['bucket']}:{f['structure']}" for f in flows),
+                       notes=notes, data={
+                           "flows": flows, "iv_window_minutes": UNCONF_IV_WINDOW_MIN,
+                           "definition": "largest direction-unconfirmed flows of the option-trades tape (premium >= "
+                                         "min_premium), by contract and bucket. structure: companion = another contract "
+                                         f"printing within {UNCONF_COMPANION_SECONDS:g}s of the largest print for >= "
+                                         f"{UNCONF_COMPANION_SHARE:.0%} of its size (none -> standalone, other expiry -> "
+                                         "roll, else spread). iv = median print IV of this strike in the "
+                                         f"{UNCONF_IV_WINDOW_MIN} minutes before the first print / after the last print; "
+                                         "iv_other_strikes = median change over the other strikes of the same expiry and "
+                                         "type that printed on both sides; skew = median IV of the out-of-the-money "
+                                         "strikes minus the IV of the strike nearest spot (call skew for a call). "
+                                         "largest_print.price_pos = (price - bid) / (ask - bid), 1 = at the ask. "
+                                         "follow_on = UW flow alerts after the last print, same type and same strike, or "
+                                         "same expiry with a strike within 10%; ascending_buy = RepeatedHitsAscendingFill with more ask-side "
+                                         "premium. Windows and thresholds are ours"})
 
 
 # --------------------------------------------------------------------------- L4 gex-levels
@@ -1620,7 +1889,7 @@ def layer_offlit_levels(ctx: Ctx, bin_size: float = 0.25) -> LayerResult:
         "note": "FINRA off-exchange vs Nasdaq lit only (UW); second view on darkpool-levels"})
 
 
-def layer_contract_history(ctx: Ctx, oi_change: Optional[LayerResult], gex: Optional[LayerResult]) -> LayerResult:
+def layer_contract_history(ctx: Ctx, oi_change: Optional[LayerResult], mq: Optional[LayerResult]) -> LayerResult:
     if not (oi_change and oi_change.ok):
         return FAIL("needs oi-change")
     data = oi_change.data or {}
@@ -1636,7 +1905,8 @@ def layer_contract_history(ctx: Ctx, oi_change: Optional[LayerResult], gex: Opti
         add(c["sym"])
     for c in ranked[:2]:
         add(c["sym"])
-    walls = (gex.data or {}).get("latest") if (gex and gex.ok) else None
+    lv = (mq.data or {}).get("levels") if (mq and mq.ok) else None   # MenthorQ's walls (ZZ 2026-12-03), not UW's
+    walls = {"call_wall": lv.get("call_resistance"), "put_wall": lv.get("put_support")} if lv else None
     if walls:
         for kind, typ in (("call_wall", "call"), ("put_wall", "put")):
             k = walls.get(kind)
@@ -1658,7 +1928,8 @@ def layer_contract_history(ctx: Ctx, oi_change: Optional[LayerResult], gex: Opti
         return FAIL("empty payloads (`chains`)")
     return LayerResult(ok=True, as_of=end, rows=sum(len(v) for v in out.values()), extra=f"contracts={got}/{len(picks)}",
                        notes=pit_note(ctx, f"daily rows through {end}; D's opening OI is in oi-change"),
-                       data={"selection": "unexpired only: top 3 OI increases, top 2 decreases, largest-OI contract at call_wall / put_wall",
+                       data={"selection": "unexpired only: top 3 OI increases, top 2 decreases, largest-OI contract at MenthorQ's "
+                                          "Call Resistance / Put Support",
                              "contracts": out})
 
 
@@ -1670,3 +1941,22 @@ def screener_subset(row: Dict[str, Any]) -> Dict[str, Any]:
             v = row[k]
             out[k] = v if k in ("ticker", "date", "sector", "industry_type", "next_earnings_date", "er_time") else num(v)
     return out
+
+
+# --------------------------------------------------------------------------- MenthorQ (not UW)
+def layer_menthorq(ctx: Ctx) -> LayerResult:
+    """MenthorQ's GEX / DEX of D through the MenthorQ tab in DICloak (uwsf/menthorq.py). ZZ 2026-12-03: "以后gex dex
+    vex用menthorq取的，不要用uw api的": every dealer number in the brief comes from here; UW's gex layers are not read."""
+    from . import menthorq as MQ
+    if ctx.pit:
+        return FAIL("point-in-time mode: MenthorQ keeps only its newest snapshot")
+    try:
+        snap, raw = MQ.snapshot(ctx.T, ctx.D, ctx.today_ny)
+    except MQ.MQUnavailable as e:
+        return FAIL(f"MenthorQ: {e}")
+    os.makedirs(ctx.raw_dir, exist_ok=True)
+    with open(os.path.join(ctx.raw_dir, f"menthorq_{snap['frequency']}.json"), "w") as fh:
+        json.dump({"fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "body": raw}, fh)
+    lv = snap["levels"]
+    return LayerResult(ok=True, as_of=snap["snapshot_et"] + " ET", rows=len(snap["strikes"]["rows"]), data=snap,
+                       extra=f"{snap['frequency']} net_gex={snap['totals']['net_gex']:,.0f} hvl={lv.get('hvl')}")
