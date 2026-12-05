@@ -1,0 +1,52 @@
+UW short-engine fetch · target 2026-12-04 · latest trading day 2026-12-04 · run 2026-12-04 17:02 EST
+UW usage: daily used=?/? · this run: 54 requests, 40 cache hits, 64s
+calendar: Fri · 19 weekdays to month end (2026-12-31) · 19 to quarter end · last quad witching 2026-09-18 (77d ago)
+watchlist (breaker board, SHORT_ENGINE §3) net gamma < 0 → 0/0
+watchlist group [AI基建/电力] net gamma < 0 → 0/0; missing NVT
+✅ RAN screener-batch as-of 2026-12-04 rows=1
+✅ RAN correlations as-of 2026-12-04 rows=2
+✅ RAN sector-etf-flows as-of 2026-12-03 rows=30 etfs=XLI
+
+== NVT ==
+✅ RAN darkpool-levels as-of 2026-12-04 rows=15 days=22/22
+✅ RAN darkpool as-of 2026-12-04T21:09:00Z rows=14 blocks=14 spot=112.5
+     note: UW dark pool feed only carries prints with premium >= $100k
+✅ RAN option-trades as-of 2026-12-04T14:37:57.708000Z rows=1 premium>=50,000 pages=1
+❌ FAIL menthorq reason: MenthorQ: MenthorQ API: HTTP 404 for /options/matrix/NVT?frequency=eod: {"detail":"No eod option matrix data found for 'NVT'"}
+✅ RAN short-interest as-of 2026-11-13 rows=131 lag=21d
+     note: FINRA short interest lags; 21 calendar days behind 2026-12-04
+✅ RAN short-volume as-of 2026-12-03 rows=500 ratio=0.539
+✅ RAN short-data as-of 2026-12-04T15:26:02Z rows=1000
+coverage 6/7
+-- supplemental --
+✅ RAN gex-levels as-of 2026-12-04 2026-12-04T21:00:00.000000Z rows=12 days=6 sources=vol,oi
+✅ RAN greek-exposure as-of 2026-12-04 rows=251 net_gamma=3859.8624
+✅ RAN lit-blocks as-of 2026-12-04T20:46:00Z rows=0 blocks=0
+     note: UW lit feed only carries large prints (not the full lit tape)
+✅ RAN ohlc-daily as-of 2026-12-04 rows=252
+✅ RAN ohlc-5m as-of 2026-12-04T21:35:00Z rows=417 days=5/5
+✅ RAN oi-change as-of 2026-12-04 rows=606 pages=2
+✅ RAN option-contracts as-of 2026-12-04T21:40:35Z rows=36 nstrk=18
+✅ RAN oi-per-strike as-of 2026-12-04 rows=53 prev=2026-12-03
+✅ RAN options-volume as-of 2026-12-04 rows=30
+✅ RAN interpolated-iv as-of 2026-12-04 rows=9
+✅ RAN iv-rv as-of 2026-12-04 rows=63 iv30=0.616 rv21_last=['2026-12-04', 0.877482]
+❌ FAIL option-sentiment reason: empty payload
+✅ RAN unusualness as-of 2026-12-04 rows=1
+✅ RAN options-pulse as-of 2026-12-04 1600 rows=39
+✅ RAN multi-leg as-of 2026-12-04 rows=0 days=5 min_size=50
+✅ RAN flow-per-strike as-of 2026-12-04 rows=18 days=5/5
+✅ RAN net-prem-ticks as-of 2026-12-04 rows=45
+✅ RAN greek-exposure-strike as-of 2026-12-04 rows=53
+✅ RAN offlit-levels as-of 2026-12-04 rows=5934 bins=25
+✅ RAN flow-alerts as-of 2026-12-04T17:39:00.598255Z rows=1 pages=1
+✅ RAN spot-gex as-of 2026-12-04T20:59:53.499000Z rows=385 gamma_oi=452034.88
+✅ RAN contract-history as-of 2026-12-04 rows=150 contracts=5/5
+✅ RAN rr-skew as-of 2026-12-04 rows=253 expiry=2027-01-15 delta=25
+✅ RAN unconfirmed-prints as-of 2026-12-04 rows=0 none
+✅ RAN screener as-of 2026-12-04 rows=1
+supplemental 24/25
+spot 112.5 (DP NBBO mid @ 2026-12-04T21:09:00Z) · last RTH mid 112.035 @ 2026-12-04T20:59:50Z
+session through 2026-12-04T21:40:00Z: prev close 118.15 · premarket vol 3,388 · RTH open 113.365 · last 117.99 (-0.1% vs prev close) · RTH vol 2,028,017
+block participation (≥10,000 sh or ≥$200,000, auctions excluded): dark 3.8% + lit 0.0% = 3.8% of day volume 2,385,001
+walls cross-check (gex-levels oi vs greek-exposure/strike): agree
