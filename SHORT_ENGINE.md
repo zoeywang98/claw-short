@@ -18,11 +18,11 @@
 **规则 1 · 挤仓名单跌破 2D 重心**：3 天胜率 83%，5 天 87%（29 / 23 次）
 - SI ≥ 10% float，或 SVR 连日 ≥ 55%；
 - 且 DTC ≤ 2，或最近三期 DTC 逐期上升；
-- 且 |收盘 − gamma flip| ≤ 3%（flip 用 MenthorQ 的 HVL，`template_inputs.dealer.gamma_flip.hvl`；2026-12-03 以前用的是 UW `gex_levels.latest` 的 vol 口径）；
+- 且 |收盘 − gamma flip| ≤ 3%（flip 用 MenthorQ 的 HVL，`template_inputs.dealer.gamma_flip.hvl`；2026-12-03 以前用的是 UW `gex_levels.latest` 的 vol 口径，MenthorQ 没拉到时还用它，见"数据与纪律"）；
 - 且收盘跌破 2D 重心。
 
 **规则 2 · 负 gamma 跌破 2D 重心**：3 天 84%，5 天 73%（19 / 11 次，样本小）
-- MenthorQ 的 net GEX < 0（`template_inputs.dealer.totals.net_gex`；2026-12-03 以前用的是 UW `greek_exposure.today.net_gamma`）；
+- MenthorQ 的 net GEX < 0（`template_inputs.dealer.totals.net_gex`；2026-12-03 以前用的是 UW `greek_exposure.today.net_gamma`，MenthorQ 没拉到时还用它，见"数据与纪律"）；
 - 且收盘跌破 2D 重心；
 - 且不在 IV>RV 高位。
 
@@ -79,7 +79,7 @@
 
 ## 数据与纪律
 
-- 数据只用 Unusual Whales：暗池 price-levels、short interest / volume、options-volume、option-trades、iv-rv。GEX / DEX 只用 MenthorQ（ZZ 2026-12-03："以后gex dex vex用menthorq取的，不要用uw api的"）：经 DICloak 里登录着的 MenthorQ 读（`uw_short_fetch/uwsf/menthorq.py`），没拉到时规则 1、2 按不成立处理，不拿 UW 的数代替。规则 1、2 的胜率是用 UW 的 flip / net gamma 回测的，换成 MenthorQ 以后还没有回测（MenthorQ 的 HVL 和 net GEX 有逐日历史：`/gamma-levels/{T}/eod/history`、`/metrics/{T}/gex-dex/eod`，可以补测；逐档数据只有最新一份）。MenthorQ 的 VEX 是 vega exposure（不是 vanna），只有 SPX 这类有分参与者数据的票才有，个股是空的；规则不用 VEX。
+- 数据只用 Unusual Whales：暗池 price-levels、short interest / volume、options-volume、option-trades、iv-rv。GEX / DEX 只用 MenthorQ（ZZ 2026-12-03："以后gex dex vex用menthorq取的，不要用uw api的"）：经 DICloak 里登录着的 MenthorQ 读（`uw_short_fetch/uwsf/menthorq.py`）。MenthorQ 没拉到时用 UW API 的数（ZZ 2026-12-07："mq没有就用uw api"）：`brief.py` 把 2026-12-03 以前的 UW 输入放进同样的字段（flip = gex-levels 的 vol 口径，net GEX = greek-exposure 的 net gamma，墙 = gex-levels 的 OI call / put wall，逐档 = greek-exposure/strike），`template_inputs.dealer.source` 写 uw，报告里标明用的是 UW；UW 也没有时规则 1、2 按不成立处理。规则 1、2 的胜率是用 UW 的 flip / net gamma 回测的，换成 MenthorQ 以后还没有回测（MenthorQ 的 HVL 和 net GEX 有逐日历史：`/gamma-levels/{T}/eod/history`、`/metrics/{T}/gex-dex/eod`，可以补测；逐档数据只有最新一份）。MenthorQ 的 VEX 是 vega exposure（不是 vanna），只有 SPX 这类有分参与者数据的票才有，个股是空的；规则不用 VEX。
 - 数字只用数据里出现的；缺数据写"未明确"，缺数据的条件按不成立处理。
 - 每个数据标 as-of，SI 标滞后天数。
 

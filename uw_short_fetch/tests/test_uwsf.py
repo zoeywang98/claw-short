@@ -1174,15 +1174,43 @@ class MenthorQSource(unittest.TestCase):
         self.assertEqual(d["dex_above_spot"]["first_positive_above_dense"], 120.0)
         self.assertEqual(d["net_gex_series"][-1]["net_gex"], 20.0)
 
-    def test_missing_has_no_fallback(self):
+    def test_missing_falls_back_to_uw(self):
+        """ZZ 2026-12-07 "mq没有就用uw api": the pre-12-03 UW inputs under the MenthorQ keys."""
         import brief
         layers = {"menthorq": {"status": "FAIL", "reason": "MenthorQ: no DICloak profile is open"},
-                  "greek-exposure": {"status": "RAN", "data": {"today": {"net_gamma": -5.0}}}}
+                  "greek-exposure": {"status": "RAN", "data": {
+                      "today": {"net_gamma": -5.0, "call_gamma": 10.0, "put_gamma": -15.0, "net_delta": -7.0},
+                      "series_21d": [{"date": "2026-12-01", "net_gamma": 3.0, "net_delta": 1.0},
+                                     {"date": "2026-12-02", "net_gamma": -5.0, "net_delta": -7.0}]}},
+                  "gex-levels": {"status": "RAN", "data": {
+                      "latest": {"time": "2026-12-02T19:20:00Z", "gamma_flip": 97.0, "call_wall": 105.0, "put_wall": 95.0},
+                      "latest_oi": {"gamma_flip": 99.0, "call_wall": 110.0, "put_wall": 90.0}}},
+                  "greek-exposure-strike": {"status": "RAN", "data": {
+                      "columns": ["strike", "call_gex", "put_gex", "net_gex", "call_dex", "put_dex", "net_dex"],
+                      "strikes": [[90.0, 2.0, -10.0, -8.0, 0, 0, -2.0], [95.0, 2.0, -4.0, -2.0, 0, 0, 1.0],
+                                  [105.0, 6.0, -2.0, 4.0, 0, 0, -10.0], [110.0, 10.0, -1.0, 9.0, 0, 0, -6.0],
+                                  [115.0, 1.0, 0.0, 1.0, 0, 0, -2.0], [120.0, 1.0, 0.0, 1.0, 0, 0, 3.0]]}}}
+        d = brief.dealer_inputs(layers, 100.0)
+        self.assertEqual(d["source"], "uw")
+        self.assertNotIn("missing", d)
+        self.assertIn("DICloak", d["fallback_reason"])
+        self.assertEqual(d["totals"]["net_gex"], -5.0)                       # rule 2 input: UW net gamma
+        self.assertEqual((d["gamma_flip"]["hvl"], d["gamma_flip"]["uw_oi"]), (97.0, 99.0))   # rule 1: vol flip
+        self.assertEqual((d["walls"]["call_resistance"], d["walls"]["put_support"]), (110.0, 90.0))
+        self.assertEqual(d["net_gex_series"][-1], {"date": "2026-12-02", "net_gex": -5.0, "net_dex": -7.0})
+        self.assertEqual(d["put_gamma_nodes_below_spot"][0], [90.0, -10.0])
+        self.assertEqual(d["call_gamma_nodes_above_spot"][0], [110.0, 10.0])
+        self.assertEqual((d["dex_above_spot"]["dense_low"], d["dex_above_spot"]["dense_high"]), (105.0, 110.0))
+        self.assertEqual(d["dex_above_spot"]["first_positive_above_dense"], 120.0)
+        self.assertEqual(brief.menthorq(layers), {"missing": "MenthorQ: no DICloak profile is open"})
+
+    def test_missing_everywhere(self):
+        import brief
+        layers = {"menthorq": {"status": "FAIL", "reason": "MenthorQ: no DICloak profile is open"}}
         d = brief.dealer_inputs(layers, 100.0)
         self.assertIn("DICloak", d["missing"])
         self.assertEqual(d["net_gex_series"], [])
         self.assertIsNone(d["gamma_flip"]["hvl"])
-        self.assertEqual(brief.menthorq(layers), {"missing": "MenthorQ: no DICloak profile is open"})
 
     def test_layer_refuses_point_in_time(self):
         from datetime import datetime, timezone

@@ -220,7 +220,8 @@ def flow_iv_history(T: str, D: str, today: Optional[Dict[str, Any]], complete: b
 
 
 def group_gamma(net_gamma: Dict[str, Optional[float]]) -> List[Dict[str, Any]]:
-    """Negative-gamma count per watchlist group, from each fetched ticker's MenthorQ net GEX (data only)."""
+    """Negative-gamma count per watchlist group, from each fetched ticker's MenthorQ net GEX, UW's net gamma when
+    MenthorQ is missing (ZZ 2026-12-07) (data only)."""
     out = []
     for slug, g in W.WATCHLIST.items():
         names = [t for t in g["tickers"] if t in net_gamma]  # type: ignore[union-attr]
@@ -401,8 +402,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         dp_checks[T] = dl.data.get("source_check") if (dl and dl.ok and isinstance(dl.data, dict)) else None
         lines, core_ok, sup_ok, sup_n = ticker_log(T, res, derived, pit=cutoff is not None)
         all_core_ok &= core_ok == len(CORE_LAYERS)
-        mq = res.get("menthorq")   # MenthorQ's net GEX (ZZ 2026-12-03 "不要用uw api的"); missing = None, no UW fallback
-        net_gamma[T] = mq.data["totals"]["net_gex"] if (mq and mq.ok) else None
+        mq = res.get("menthorq")   # MenthorQ's net GEX (ZZ 2026-12-03 "不要用uw api的")
+        ge = res.get("greek-exposure")   # MenthorQ missing -> UW's net gamma (ZZ 2026-12-07 "mq没有就用uw api")
+        net_gamma[T] = (mq.data["totals"]["net_gex"] if (mq and mq.ok) else
+                        ((ge.data.get("today") or {}).get("net_gamma") if (ge and ge.ok and isinstance(ge.data, dict)) else None))
         ot = res.get("option-trades")
         session_done = D < today_ny or (now_ny.hour, now_ny.minute) >= (16, 15)
         derived["flow_iv"] = flow_iv_history(T, D, ot.data["aggregates"]["flow_iv"] if (ot and ot.ok) else None,

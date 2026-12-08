@@ -8,13 +8,13 @@
   - 收盘：price.derived.close
   - 1M / 1W / 2D 重心：darkpool_levels.windows 的 centroid_top8
   - SI、DTC：short_interest.latest 和 series；SVR：short_volume
-  - gamma flip：template_inputs.dealer.gamma_flip.hvl（MenthorQ 的 HVL）
-  - net gamma：template_inputs.dealer.totals.net_gex（MenthorQ 的 net GEX）
-  - GEX / DEX 只用 MenthorQ（ZZ 2026-12-03："以后gex dex vex用menthorq取的，不要用uw api的"），都在 template_inputs.dealer 和 menthorq 里。dealer.missing 有值（MenthorQ 没拉到）时，规则 1、2 按不成立处理
+  - gamma flip：template_inputs.dealer.gamma_flip.hvl（MenthorQ 的 HVL；dealer.source 是 uw 时是 UW gex-levels 的 vol 口径 flip）
+  - net gamma：template_inputs.dealer.totals.net_gex（MenthorQ 的 net GEX；dealer.source 是 uw 时是 UW greek-exposure 的 net gamma）
+  - GEX / DEX 先用 MenthorQ（ZZ 2026-12-03："以后gex dex vex用menthorq取的，不要用uw api的"），都在 template_inputs.dealer 和 menthorq 里。MenthorQ 没拉到时 template_inputs.dealer 已经换成 UW API 的数（ZZ 2026-12-07："mq没有就用uw api"）：dealer.source 是 uw，fallback_reason 写 MenthorQ 为什么没拉到，字段名不变，规则 1、2 照常用这些字段判。UW 也没有时 dealer.missing 有值，规则 1、2 按不成立处理
   - IV30 / RV21：iv_rv 最后一天；IV rank：screener.iv_rank
   - put 被买：template_inputs.options.directional.net_put_premium（UW 全日净 put premium 减去方向未确认和多腿大单的净额）
   - 浅：template_inputs.dark_pool 的 close_vs_2D.below_pct 和 prev_session.close_below_2D
-  - 派发确认看重心迁移和 K 线（价格是否失守高位、回踩站不回）；派发指纹和 flow 偏空看 option_trades、oi_change、flow_per_strike。期权 flow 按 ask / bid 意图净额读，不按 call / put 计数；画墙只用 template_inputs.dealer（MenthorQ 的 Call Resistance / Put Support / HVL 和逐档 GEX），永远不用期权 flow 的 strike。
+  - 派发确认看重心迁移和 K 线（价格是否失守高位、回踩站不回）；派发指纹和 flow 偏空看 option_trades、oi_change、flow_per_strike。期权 flow 按 ask / bid 意图净额读，不按 call / put 计数；画墙只用 template_inputs.dealer（MenthorQ 的 Call Resistance / Put Support / HVL 和逐档 GEX；dealer.source 是 uw 时是 UW 的 OI call / put wall、vol 口径 flip 和 greek-exposure/strike），永远不用期权 flow 的 strike。
   - 期权成交先分 condition（SHORT_ENGINE"定义 · 期权成交的 condition"，Olivia 2026-12-02）：flow 偏空和"call 写在 bid"只算方向可读的成交。option_trades.aggregates 顶层的 premium_by_type_side、net_call_premium、net_put_premium、bullish_premium、bearish_premium 和 top_contracts 的 ask / bid 已经只含这类成交（cond 是 regular / sweep / sl_auction）。all_prints、not_directional、top_contracts 的 other_premium，以及 option_trades.trades 里 cond 是别的值的成交，都是方向未确认或多腿，不当作买入或卖出。次日 OI 只说明开仓还是平仓，不说明方向。
 - Finviz 的 SI 只在"空头闸"里对照，不参与判定。
 - 持仓：消息里有"持仓状态（holding）"时，表示之前开过的空单还没结束（SHORT_ENGINE"持有"）。
@@ -26,7 +26,7 @@
 
 ## 输出格式（固定格式，ZZ 2026-10-17："不要每天编造你自己的语言，每天的分析结构要统一"）
 
-每份报告只有下面这些行：顺序、段落标题、每行的句式都不变。下面的 ``` 只是用来框出格式，输出时不要加代码块（只有最后的 watch 块用代码块）。<…> 换成数据，[A|B] 从给定说法里选一个，不准换成别的说法。不加段落、不加解释性长句、不用比喻、不造新词；每个 bullet 只写一句。价位按数据保留：100 以上取整数，100 以下保留 1–2 位小数；同一句里两个价位取整后相同（如收盘 989.04、重心 989.50）就都保留 1 位小数。其它数字：日期一律写 MM-DD；Net GEX 是 MenthorQ 的美元数，|值| ≥ 1 亿写"x.x 亿"（−1.5 亿），其余写整数"万"加千分位（2,332 万）；百分比保留 1 位小数；负号用"−"；股数 / 张数 ≥1 万写"万"（31.2 万），不到 1 万写整数加千分位（1,026）。所需数字都在本票数据的 template_inputs 里（缺什么写"未明确"）。
+每份报告只有下面这些行：顺序、段落标题、每行的句式都不变。下面的 ``` 只是用来框出格式，输出时不要加代码块（只有最后的 watch 块用代码块）。<…> 换成数据，[A|B] 从给定说法里选一个，不准换成别的说法。不加段落、不加解释性长句、不用比喻、不造新词；每个 bullet 只写一句。价位按数据保留：100 以上取整数，100 以下保留 1–2 位小数；同一句里两个价位取整后相同（如收盘 989.04、重心 989.50）就都保留 1 位小数。其它数字：日期一律写 MM-DD；Net GEX 是 MenthorQ 的美元数，|值| ≥ 1 亿写"x.x 亿"（−1.5 亿），其余写整数"万"加千分位（2,332 万）；dealer.source 是 uw 时 Net GEX 是 UW 的 net gamma，不是美元数，写整数加千分位（−1,636,106）；百分比保留 1 位小数；负号用"−"；股数 / 张数 ≥1 万写"万"（31.2 万），不到 1 万写整数加千分位（1,026）。所需数字都在本票数据的 template_inputs 里（缺什么写"未明确"）。
 
 ```
 **<T> 综合结构：<偏空|偏多|中性>，<阶段>**
@@ -83,7 +83,7 @@ IV
 
 - 综合结构方向：close 低于 DP 成本区且 1W、2D 重心都低于 1M → 偏空；close 高于 DP 成本区且 1W、2D 重心都高于 1M → 偏多；其它 → 中性。
 - 阶段只用这几种：偏空时，close 在承接观察区（Dark Pool 观察区那一行的区间）内或距其上沿 ≤1% → "但进入第一承接观察区"；close 距"反弹首先面对"的第一个价位 ≤1% → "但反弹进入第一压力区"；否则 4H 下降 → "下跌趋势延续"，其它 → "方向待确认"。偏多时，close 在派发观察区内或距其下沿 ≤1% → "但进入第一压力观察区"；距"回落首先面对"第一个价位 ≤1% → "但回踩第一支撑区"；否则 4H 上升 → "上涨趋势延续"，其它 → "方向待确认"。中性 → "区间震荡" 或 "方向待确认"。
-- 结论行：命中规则写"✅ 做空 · 规则 <n>"（命中几条写几条，用"、"隔开），没命中写"⚪ 不做空"。" · 浅"只跟在 ✅ 做空 的规则号后面（✅ 持有 不加），两条都满足才加：close_vs_2D.below_pct ≤ 2.0；prev_session.close_below_2D 是 false。prev_session 缺失或 close_below_2D 不是 false 就不加。<提示> 只在有时写，每项用 " · " 接在后面：⚪ 写"原因：<没跌破 2D 重心|跌破 2D 但没命中规则|<MM-DD> 空单今天收盘站回失效位|<MM-DD> 空单满 21 天>"；数据 as-of 不是当天写"⚠ <层> = T-1"；核心层 FAIL 写"❌ <层>"。
+- 结论行：命中规则写"✅ 做空 · 规则 <n>"（命中几条写几条，用"、"隔开），没命中写"⚪ 不做空"。" · 浅"只跟在 ✅ 做空 的规则号后面（✅ 持有 不加），两条都满足才加：close_vs_2D.below_pct ≤ 2.0；prev_session.close_below_2D 是 false。prev_session 缺失或 close_below_2D 不是 false 就不加。<提示> 只在有时写，每项用 " · " 接在后面：⚪ 写"原因：<没跌破 2D 重心|跌破 2D 但没命中规则|<MM-DD> 空单今天收盘站回失效位|<MM-DD> 空单满 21 天>"；数据 as-of 不是当天写"⚠ <层> = T-1"；核心层 FAIL 写"❌ <层>"，menthorq FAIL 而 dealer.source 是 uw 时写"❌ menthorq（GEX/DEX 用 UW）"。
 - 4H：用 template_inputs.bars_4h。last_12_halves 里 last_6 的 high 和 low 都低于 earlier_6 → 下降趋势；都高于 → 上升趋势；其它 → 震荡区间。prev_session_12_halves 按同一规则得到同一结论 → "继续处于"，否则 → "转为"。括号里写判定用的两组数："前 6 根 高 <earlier_6.high> 低 <earlier_6.low> → 近 6 根 高 <last_6.high> 低 <last_6.low>"。
 - DP成本区 = template_inputs.dark_pool.windows 里 1D、2D、1W 三个 centroid_top8 的最小值–最大值。close 低于最小值 → 低于；高于最大值 → 高于；否则 → 位于…内。
 - 反弹首先面对（close 低于或位于成本区时用"反弹"，高于时用"回落"）：从 1D / 2D / 1W 重心、gamma flip（dealer.gamma_flip.hvl）、负 DEX 密集区下沿、Call Resistance（dealer.walls.call_resistance；回落时换成主要 Put gamma 节点和 Put Support，dealer.walls.put_support）、最近 6 根 4H 的最高价（回落时用最低价）里，取 close 上方（回落时取下方）最近的三个，由近到远；相距 ≤0.5% 的合并成"a–b"，合并后不满三个就继续往外取，直到三个或候选用完。
@@ -100,7 +100,8 @@ IV
 - Options 第 6 行（Olivia 2026-12-02 的表：OI Change → 开仓 / 平仓；Bid-Ask + Trade Conditions → 谁主动；IV Change + Skew Change → 波动率供需；Strike、Expiry、Size、Timestamp → Spread / Roll / Standalone）：只在第 5 行写了第一种、而且 template_inputs.options.unconfirmed.largest 不是空的时候才写，否则整行删掉。全用 largest 的第一项，它就是第 5 行"最大的是"那个合约。structure 是 standalone → "没有配对成交（Standalone）"，spread → "同一时间有同到期的配对成交（Spread）"，roll → "同一时间有跨到期的配对成交（Roll）"。iv.read 是 up → "上升"，down → "下降"，flat → "基本不变"，后面括号写 iv.before → iv.after（百分比，1 位小数）；iv.read 缺失 → 写"成交前后 IV 未明确"，不带括号。price_read 是 ask / bid / mid / 缺失 → 靠近 ask / 靠近 bid / 在中间 / 未明确。skew（合约是 call 写"Call skew"，put 写"Put skew"）：skew.read 是 up → "变贵"，down → "变便宜"，flat → "基本不变"，缺失 → "未明确"。后续同类订单（Olivia 2026-12-02："不单单看次日OI,还需要看IV,和call skew，以及后续订单是不是acend buy"）：只写两个条数，不下判断：<n> = follow_on.ascending_buy.alerts，<m> = follow_on.descending_sell.alerts，是 0 也照写；follow_on 缺失 → "后续同类订单未明确"。结尾固定写"；开仓还是平仓等明早 OI"。这一行只描述，不改第 3、4 行、综合和档位。
 - 综合：call / put 净 premium 用 template_inputs.options.directional 的 net_call_premium / net_put_premium。短线 = 偏空（≤30 天 put 的 ask 多于 bid，或 Ask-side Put 明显增加，且 call 净 premium 为负）/ 防守性偏空（满足偏空但 ≤30 天 put 大单多腿占一半以上，或没有 sweep）/ 偏多（反过来：call ask 多于 bid 或 Ask-side Call 明显增加，且 put 净 premium 为负）/ 其它中性。长期资金 = 远月 Call 有承接 → 尚未明显撤离；远月 Call 以卖出为主且远月 Put 有单腿买入 → 在撤离；远月 Call 以卖出为主或没有明显方向 → 没有承接；远月 Call 有承接且远月 Put 以卖出为主 → 在加仓。
 - Net GEX：template_inputs.dealer.net_gex_series 最后一天的 net_gex 定正负；|net| < dealer.totals 里 call_gex、|put_gex| 较大者的 10% → 加"，但接近零"。括号写今日值和前一日值。
-- MenthorQ 没拉到（template_inputs.dealer.missing 有值）：Dealer Positioning 和 Delta Exposure 各只写一行"- MenthorQ 没拉到"；反弹 / 回落首先面对、观察区里的 gamma 候选（HVL、墙、gamma 节点、负 DEX 下沿）都不用，不拿别的数代替。
+- dealer.source 是 uw（MenthorQ 没拉到，ZZ 2026-12-07："mq没有就用uw api"）：Dealer Positioning 和 Delta Exposure 照常写，第 2 行换成"- Gamma flip <hvl>（UW vol 口径；OI 口径 <gamma_flip.uw_oi>）"，其余行、反弹 / 回落首先面对、观察区都照常用 dealer 里的字段（HVL 就是 UW 的 vol 口径 flip，Call Resistance / Put Support 就是 UW 的 OI call / put wall）。
+- MenthorQ 和 UW 都没拉到（template_inputs.dealer.missing 有值）：Dealer Positioning 和 Delta Exposure 各只写一行"- MenthorQ 没拉到"；反弹 / 回落首先面对、观察区里的 gamma 候选（HVL、墙、gamma 节点、负 DEX 下沿）都不用。
 - 主要 Put gamma 节点 = template_inputs.dealer.put_gamma_nodes_below_spot 的第一个。最后一行看 HVL（dealer.gamma_flip.hvl）：close 低于它 → "站回…收敛"；高于 → "跌破…放大"。
 - Delta Exposure：dex_above_spot 的 dense_low–dense_high 和 first_positive_above_dense。dense_negative 为空时这一段只写一行"- 现价上方没有负DEX密集区"；first_positive_above_dense 为空时第 3 行写"- 现价上方 30% 内没有转正"。
 - IV：template_inputs.iv 的 7d 和 30d。front_7d_minus_30d ≥ +0.015 → 仍高于；≤ −0.015 → 低于；其它 → 接近。IV rank < 30 → 低位，30–70 → 中位，> 70 → 高位。结构两行按档位：

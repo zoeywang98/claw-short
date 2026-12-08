@@ -160,15 +160,73 @@ DEX_DEF = ("strikes in (spot, spot*1.3]; dense = net_dex < 0 and at least half o
            "first strike above the last strike still at <= -25% of the most negative, with net_dex >= +10% of it")
 
 
+def uw_dealer_inputs(L, spot, why):
+    """MenthorQ missing -> UW API (ZZ 2026-12-07: "mq没有就用uw api"). Same keys as the MenthorQ version, so the template
+    and rules 1 / 2 read the same fields; the numbers are the UW inputs used before 2026-12-03: flip (`hvl`) = gex-levels
+    vol basis (rule 1 then; the OI-basis flip rides along), net = greek-exposure net_gamma (rule 2 then), walls =
+    gex-levels OI call / put wall (the vol walls ride along), per strike = greek-exposure/strike (OI basis). UW's gamma
+    figures are not MenthorQ's dollars. None when UW has none of these either."""
+    ge, gx, ges = data(L, "greek-exposure"), data(L, "gex-levels"), data(L, "greek-exposure-strike")
+    today, vol, oi = ge.get("today") or {}, gx.get("latest") or {}, gx.get("latest_oi") or {}
+    strikes = [[s[0], s[1], s[2], s[3], s[6] if len(s) > 6 else None]   # [strike, call_gex, put_gex, net_gex, net_dex]
+               for s in (ges.get("strikes") or []) if s and s[0] is not None]
+    if not (today or vol or oi or strikes):
+        return None
+    return {
+        "source": "uw", "fallback_reason": why, "snapshot_et": vol.get("time") or oi.get("time"),
+        "units": "UW greek-exposure (not MenthorQ dollars)",
+        "net_gex_series": [{"date": x.get("date"), "net_gex": x.get("net_gamma"), "net_dex": x.get("net_delta")}
+                           for x in (ge.get("series_21d") or [])[-5:]],
+        "totals": {"net_gex": today.get("net_gamma"), "call_gex": today.get("call_gamma"),
+                   "put_gex": today.get("put_gamma"), "net_dex": today.get("net_delta")},
+        "gamma_flip": {"hvl": vol.get("gamma_flip"), "basis": "UW gex-levels vol", "uw_oi": oi.get("gamma_flip")},
+        "walls": {"call_resistance": oi.get("call_wall"), "put_support": oi.get("put_wall"), "basis": "UW gex-levels oi",
+                  "uw_vol_call_wall": vol.get("call_wall"), "uw_vol_put_wall": vol.get("put_wall")},
+        **strike_nodes(strikes, spot, "UW greek-exposure/strike: open-interest basis"),
+    }
+
+
+def strike_nodes(strikes, spot, source):
+    """Per-strike rows [strike, call_gex, put_gex, net_gex, net_dex] -> the gamma nodes and the DEX zone the template reads."""
+    near = [s for s in strikes if spot and spot * 0.8 <= s[0] <= spot * 1.2]
+    below = [s for s in near if s[0] < spot]
+    above = [s for s in near if s[0] > spot]
+    dex_above = [s for s in strikes if spot and spot < s[0] <= spot * 1.3]
+    neg = [s for s in dex_above if (s[4] or 0) < 0]
+    biggest = max((-s[4] for s in neg), default=0)
+    dense = [s for s in neg if -s[4] >= 0.5 * biggest] if biggest else []
+    first_pos = None
+    if dense:   # above the last still-heavy negative strike, the first clearly positive one (tiny strikes ignored)
+        last_heavy = max(s[0] for s in neg if -s[4] >= 0.25 * biggest)
+        first_pos = next((s[0] for s in dex_above if s[0] > last_heavy and (s[4] or 0) >= 0.1 * biggest), None)
+    return {
+        "strikes_spot_pm20pct": {"columns": ["strike", "call_gex", "put_gex", "net_gex", "net_dex"], "rows": near,
+                                 "source": source},
+        "put_gamma_nodes_below_spot": [[s[0], s[2]] for s in sorted(below, key=lambda s: s[2] or 0)[:3]],
+        "put_gamma_nodes_above_spot": [[s[0], s[2]] for s in sorted(above, key=lambda s: s[2] or 0)[:2]],
+        "call_gamma_nodes_above_spot": [[s[0], s[1]] for s in sorted(above, key=lambda s: -(s[1] or 0))[:3]],
+        "dex_above_spot": {"dense_negative": [[s[0], s[4]] for s in dense],
+                           "dense_low": min((s[0] for s in dense), default=None),
+                           "dense_high": max((s[0] for s in dense), default=None),
+                           "first_positive_above_dense": first_pos, "definition": DEX_DEF},
+    }
+
+
 def dealer_inputs(L, spot):
     """template_inputs.dealer from MenthorQ (ZZ 2026-12-03: "以后gex dex vex用menthorq取的，不要用uw api的"). The node and
     DEX-zone rules are the ones used on UW's numbers before, now on MenthorQ's per-strike rows (all expirations, OI
     basis; call side = (abs + net) / 2, put side = (net - abs) / 2). Flip = MenthorQ's HVL, walls = its Call
-    Resistance / Put Support. MenthorQ missing: every field empty and `missing` says why (no UW fallback)."""
+    Resistance / Put Support. MenthorQ missing: UW API's numbers under the same keys, source "uw" (ZZ 2026-12-07: "mq没有
+    就用uw api"); UW missing too: every field empty and `missing` says why."""
     lay = L.get("menthorq") or {}
     mq = lay.get("data") or {}
     if lay.get("status") != "RAN" or not mq:
-        return {"source": "menthorq", "missing": lay.get("reason") or "menthorq layer missing", "net_gex_series": [],
+        why = lay.get("reason") or "menthorq layer missing"
+        uw = uw_dealer_inputs(L, spot, why)
+        if uw:
+            return uw
+        return {"source": "menthorq", "missing": why + "; UW greek-exposure / gex-levels missing too",
+                "net_gex_series": [],
                 "totals": None, "gamma_flip": {"hvl": None}, "walls": None, "strikes_spot_pm20pct": None,
                 "put_gamma_nodes_below_spot": [], "put_gamma_nodes_above_spot": [], "call_gamma_nodes_above_spot": [],
                 "dex_above_spot": {"dense_negative": [], "dense_low": None, "dense_high": None,
@@ -716,7 +774,7 @@ def write_market_brief(day):
             "negative": sum(g.get("negative") or 0 for g in groups), "n": sum(g.get("n") or 0 for g in groups),
             "negative_names": [t for g in groups for t in (g.get("negative_names") or [])],
             "rule": "SHORT_ENGINE §3: board = the watchlist; breaker trips at <= 4 negative-gamma names",
-            "net_gex_source": "MenthorQ (ZZ 2026-12-03); UW greek-exposure before"}
+            "net_gex_source": "MenthorQ (ZZ 2026-12-03); UW greek-exposure net gamma before that, and whenever MenthorQ is missing (ZZ 2026-12-07)"}
     with open(os.path.join(day, "market_brief.json"), "w") as f:
         json.dump(rnd(market), f, ensure_ascii=False, separators=(",", ":"))
 
@@ -741,7 +799,9 @@ def cross_row(snap):
     avg = (m1.get("dark_total") / m1.get("days_present")) if m1.get("dark_total") and m1.get("days_present") else None
     bp = ((der.get("block_participation") or {}).get("either") or {}).get("pct_total")
     sc = data(L, "screener")
-    ge = (data(L, "menthorq").get("totals") or {}).get("net_gex")   # MenthorQ (ZZ 2026-12-03), not UW's net gamma
+    ge = (data(L, "menthorq").get("totals") or {}).get("net_gex")   # MenthorQ (ZZ 2026-12-03); missing -> UW net gamma
+    if ge is None:                                                   # (ZZ 2026-12-07 "mq没有就用uw api")
+        ge = (data(L, "greek-exposure").get("today") or {}).get("net_gamma")
     return [snap.get("ticker"), snap.get("group"), sc.get("sector"), oh.get("close"), oh.get("ret_1d"), oh.get("ret_5d"),
             oh.get("ret_21d"), svs[-1].get("short_volume_ratio") if svs else None,
             svs[-2].get("short_volume_ratio") if len(svs) > 1 else None, d1.get("dark_total"), avg,
@@ -750,7 +810,7 @@ def cross_row(snap):
 
 
 CROSS_COLUMNS = ["ticker", "group", "sector", "close", "ret_1d", "ret_5d", "ret_21d", "svr", "svr_prev",
-                 "dp_dark_1d", "dp_dark_1m_avg", "dp_1d_vs_1m_avg", "dp_pct_1d", "block_participation", "net_gex_menthorq",
+                 "dp_dark_1d", "dp_dark_1m_avg", "dp_1d_vs_1m_avg", "dp_pct_1d", "block_participation", "net_gex_mq_or_uw",
                  "relative_volume", "iv30"]
 
 

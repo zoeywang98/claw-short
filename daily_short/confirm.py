@@ -76,6 +76,10 @@ def latest_scan_before(D):
 def pick_oi_rows(oc, brief):
     """Totals, the largest changes, and every row at MenthorQ's wall / HVL strikes or on last night's top flow contracts."""
     mq = (brief.get("menthorq") or {}).get("levels") or {}   # MenthorQ, not UW gex-levels (ZZ 2026-12-03)
+    dl = (brief.get("template_inputs") or {}).get("dealer") or {}
+    if not mq and dl.get("source") == "uw":   # MenthorQ missing last night -> brief.py's UW fallback (ZZ 2026-12-07)
+        mq = {**{k: (dl.get("walls") or {}).get(k) for k in ("call_resistance", "put_support")},
+              "hvl": (dl.get("gamma_flip") or {}).get("hvl")}
     levels = [v for kk, v in mq.items() if kk in ("call_resistance", "put_support", "hvl") and isinstance(v, (int, float))]
     flow_syms = {c.get("sym") for c in ((brief.get("option_trades") or {}).get("aggregates") or {}).get("top_contracts") or []}
     unconf = ((brief.get("template_inputs") or {}).get("options") or {}).get("unconfirmed") or {}   # Olivia 2026-12-02: OI
@@ -97,6 +101,9 @@ def compact_structure(brief):
     dl = (brief.get("darkpool_levels") or {}).get("windows") or {}
     return {
         "menthorq": {k: (brief.get("menthorq") or {}).get(k) for k in ("snapshot_et", "levels", "totals", "net_gex_series", "missing")},
+        "uw_fallback": {k: v for k, v in ((brief.get("template_inputs") or {}).get("dealer") or {}).items()   # ZZ 2026-12-07
+                        if k in ("source", "fallback_reason", "gamma_flip", "walls", "totals", "net_gex_series")}
+        if (((brief.get("template_inputs") or {}).get("dealer") or {}).get("source") == "uw") else None,
         "option_trades": {k: ot.get(k) for k in ("basis", "premium_by_type_side", "net_call_premium", "net_put_premium",
                                                  "sweep_count", "flow_iv", "top_contracts")},
         "unconfirmed": {k: v for k, v in (((brief.get("template_inputs") or {}).get("options") or {}).get("unconfirmed") or {}).items()
