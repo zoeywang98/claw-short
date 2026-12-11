@@ -36,7 +36,9 @@ ZZ「follow claw short」）在文件后半段，只在 --web 时用；GEX/DEX �
   python3 dex_trap_monitor.py --seed     从回测数据建 cache（只跑一次）
   python3 dex_trap_monitor.py --replay   用 cache 重放，检查和回测的确认日对得上
   python3 dex_trap_monitor.py --dry      跑一遍但不改 state（看会发什么）
-  python3 dex_trap_monitor.py --morning  开盘前：查昨天确认的信号当天有没有大量 call 跟进（UW 次日 ~06:45 发布），发 ⛔ 否决 / ✅ 照做
+  python3 dex_trap_monitor.py --morning  开盘前（每个交易日一条，ZZ 2026-12-10「trap以后盘前也说」）：查昨天确认的信号当天有没有大量 call 跟进
+                                         （UW 次日 ~06:45 发布），发 ⛔ 否决 / ✅ 照做；再列没平的空单今天怎么出场、在等确认的预警；都没有也发一行。
+                                         加 --dry 只打印不改 state；DEX_TRAP_DATE=YYYY-MM-DD 按某天算（不看钟点）
 只发 ticker / 日期到 UW；token 从 ~/.openclaw/.env 读，不打印。
 """
 import os, sys, json, time, datetime as dt, urllib.request, concurrent.futures as cf
@@ -330,23 +332,114 @@ def run_api(dry=False):
         json.dump(S,open(st_p,'w'),ensure_ascii=False,indent=1)
         log(dict(d=D,ts=time.time(),watch=new_watch,signals=new_sig,exits=exits,calls=CALLS[0],have=have))
     print('\n'.join(msgs) if msgs else 'NO_REPLY')
-def morning_api():
-    """the API version, kept for reference, not called"""
+# ---------------------------------------------------------------- morning post (ZZ 2026-12-10 #claw-short-trap「trap以后盘前也说」)
+# One post every trading morning, also when there is nothing to veto-check (until 12-09 those mornings printed NO_REPLY):
+#   🔻 signals from the last close: the call-follow veto as before (⛔ / ✅) + the pre-market price vs the event's dark-pool core;
+#   shorts still on: day n, the last close vs the entry, and what ends it today under run_api()'s exits.  A close above the 21-session
+#     dark-pool centroid means out at the NEXT open, which the evening run only books after that open: the morning post says it first;
+#   ⚠️ warnings still inside their 3-session window: today's confirmation level;
+#   none of these: one line.
+# Pre-market prices are reference only; every rule still runs on closes.  Timing: from the 06:45 run (UW publishes the previous session's
+# OI ~06:45 ET); a veto check whose OI is still missing at 09:10 is posted as not checked.  No SPY pre-market bars = market holiday -> NO_REPLY.
+MORNING_FROM=6*60+40; MORNING_LATE=9*60+10; MORNING_END=9*60+25
+def mmdd(d): return d[5:].replace('-','/')
+def premarket_last(t,D):
+    """last pre-market (market_time pr) 5-minute close of day D from UW ohlc/5m; None if there is none (yet)"""
+    j=get(f'/api/stock/{t}/ohlc/5m?date={D}')
+    pr=sorted((str(r.get('start_time')),f(r.get('close'))) for r in ((j or {}).get('data') or [])
+              if r.get('market_time')=='pr' and str(r.get('start_time'))[:10]==D and r.get('close') not in (None,''))
+    return pr[-1][1] if pr else None
+def last_sessions(D):
+    """completed regular sessions before D (SPY daily bars, regular rows only); [] if UW did not answer"""
+    o=get('/api/stock/SPY/ohlc/1d?timeframe=1M&limit=90')
+    return [d for d in sorted(daily_bars((o or {}).get('data'))) if d<D]
+def new_line(p,c,v,prem,pm=None):
+    """a 🔻 from the last close (short at today's open): the veto line + where the stock is pre-market vs the event's dark-pool core"""
+    cl=((c or {}).get('px',{}).get(p['conf_d']) or [None]*4)[3]
+    tail=(f"{mmdd(p['conf_d'])} 收 {cl:.2f}" if cl else '')+(f"，盘前 {pm:.2f}（在暗池 core {p['core_lo']:.2f} {'下方' if pm<p['core_lo'] else '上方'}）" if pm else '')
+    head=(veto_line(p,v,prem) if v is not None else
+          f"- {p['t']}：⏳ {mmdd(p['conf_d'])} 的 OI 到现在还没公布，call 跟进没查成（明早补查）；信号是今天开盘空")
+    return head+(f"｜{tail.lstrip('，')}" if tail else '')
+def held_line(p,c,D,pm=None):
+    """a short already on (entered at the open after conf_d): day n, the last close vs the entry, and what ends it today. Same exits as
+    run_api(): option-dominated (zz) = the first close below the entry within 5 sessions, else the 5th close; the rest (tpsl) = a close
+    above that session's 21-session dark-pool centroid -> out at the next open (from day 2 on), the take-profit level if it is below the
+    entry (touch = out), else 赚了就走 within 5 sessions; at most 10 sessions."""
+    px=c['px']; alld=sorted(d for d in px if d<D); P=alld[-1]; days=[d for d in alld if d>p['conf_d']]
+    e=px[days[0]][0]; cl=px[P][3]; pnl=(1-cl/e)*100; m=len(days)+1; zz=p.get('mode')=='zz'
+    s=(f"- {'⛔' if p.get('veto') else ''}{p['t']} 空单第 {m} 天（{mmdd(days[0])} 开 {e:.2f} 空，{'期权主导' if zz else '非期权主导'}）："
+       f"{mmdd(P)} 收 {cl:.2f}，{'浮盈' if pnl>=0 else '浮亏'} {abs(pnl):.1f}%"+(f"，盘前 {pm:.2f}" if pm else ''))
+    if zz:
+        return s+'｜'+('今天第 5 天，收盘平（不论赚亏）' if m>=5 else f"今天收盘低于 {e:.2f} 就平（赚了就走）；没赚的话第 5 天收盘平")
+    c21=c21_at(c,alld,len(alld)-1)
+    if c21 is not None and cl>c21: return s+f"｜{mmdd(P)} 收盘高过 21 天暗池重心 {c21:.2f} → 今天开盘平（止损）"
+    tp=p.get('tp'); tp=tp if (tp is not None and tp<e) else None; parts=[]
+    if tp is not None: parts.append(f"止盈 {tp:.2f} 挂单，碰到就平")
+    elif m<=5: parts.append(f"今天收盘低于 {e:.2f} 就平（没有止盈价，赚了就走，只看前 5 天）")
+    if c21 is not None: parts.append(f"收盘高过 21 天暗池重心（{mmdd(P)} 是 {c21:.2f}）就次日开盘平")
+    parts.append('今天第 10 天，收盘平' if m>=10 else '最多 10 天')
+    return s+'｜'+'；'.join(parts)
+def watch_line(e,c,D,pm=None):
+    """a ⚠️ warning still waiting (confirmation = a close below the event's dark-pool core within 3 sessions after the event); None otherwise"""
+    px=c['px']; alld=sorted(d for d in px if d<D)
+    if not alld or e['d'] not in px or e['d']>alld[-1]: return None
+    after=[d for d in alld if d>e['d']]; lo=e['core_lo']; P=alld[-1]
+    if len(after)>=3 or any(px[d][3]<lo for d in after): return None
+    return (f"- {e['t']}（{mmdd(e['d'])} ⚠️ 预警）今天收盘跌破 {lo:.2f} 就确认、次日开盘空（3 天里的第 {len(after)+1} 天）｜{mmdd(P)} 收 {px[P][3]:.2f}"
+            +(f"，盘前 {pm:.2f}" if pm else ''))
+def morning_api(dry=False):
+    """before the open, once per trading day (see the block above): veto check of the last 🔻, shorts on, warnings waiting"""
     st_p=os.path.join(STATE,'state.json'); S=json.load(open(st_p)) if os.path.exists(st_p) else None
-    D=os.environ.get('DEX_TRAP_DATE') or today_et().isoformat()
-    now=dt.datetime.now(NY)
-    if not S or dt.date.fromisoformat(D).weekday()>=5 or (not os.environ.get('DEX_TRAP_DATE') and now.hour*60+now.minute>9*60+25): print('NO_REPLY'); return
+    D=os.environ.get('DEX_TRAP_DATE') or today_et().isoformat(); live=not os.environ.get('DEX_TRAP_DATE')
+    now=dt.datetime.now(NY); mins=now.hour*60+now.minute
+    if not S or dt.date.fromisoformat(D).weekday()>=5: print('NO_REPLY'); return
+    if live and (mins<MORNING_FROM or mins>MORNING_END or S.get('morning_posted')==D): print('NO_REPLY'); return
+    if premarket_last('SPY',D) is None:            # no pre-market session today: market holiday (or UW's 5-minute bars are down)
+        if live and mins>=MORNING_LATE: log(dict(d=D,ts=time.time(),morning='no SPY pre-market bars (holiday?)',calls=CALLS[0]))
+        print('NO_REPLY'); return
+    late=(not live) or mins>=MORNING_LATE
     todo=[p for p in S['open'] if p.get('veto') is None and not p.get('veto_checked') and p['conf_d']<D]
-    if not todo: print('NO_REPLY'); return
-    msgs=[]; done=0
+    res={}
     for p in todo:
         v,prem=call_follow(p['t'],p['conf_d'])
-        if v is None and prem is None: continue          # not published yet; the next run tries again
-        p['veto']=bool(v); p['veto_checked']=D; p['call_prem']=prem; done+=1
-        msgs.append(veto_line(p,v,prem))
-    if not done: print('NO_REPLY'); return
-    json.dump(S,open(st_p,'w'),ensure_ascii=False,indent=1); log(dict(d=D,ts=time.time(),morning=[(p['t'],p.get('veto')) for p in todo],calls=CALLS[0]))
-    print(f"☀️ **开盘前否决检查** {D[5:].replace('-','/')}\n"+'\n'.join(msgs))
+        if v is None and prem is None:              # the confirm day's OI is not out yet
+            if not late: print('NO_REPLY'); return  # the next run (15 min later) tries again
+            continue
+        res[id(p)]=(bool(v),prem)
+    C={t:load(t) for t in {p['t'] for p in S['open']}|{e['t'] for e in S.get('watch',[])}}
+    new=[]; held=[]; wat=[]; seen=set()
+    for p in S['open']:
+        c=C.get(p['t']); alld=[d for d in sorted(c['px']) if d<D] if c else []
+        if not alld or p['conf_d']>alld[-1]: continue
+        (new if p['conf_d']==alld[-1] else held).append(p)
+    for e in reversed(S.get('watch',[])):
+        if (e['t'],e['d']) in seen or not C.get(e['t']): continue
+        seen.add((e['t'],e['d']))
+        if watch_line(e,C[e['t']],D): wat.append(e)
+    wat.sort(key=lambda e:(e['d'],e['t']))
+    pm={t:premarket_last(t,D) for t in {p['t'] for p in new+held}|{e['t'] for e in wat}}
+    cal=last_sessions(D); last=max([d for d in S['done'] if d<D],default=None)
+    stale=bool(cal) and last is not None and last<cal[-1]
+    L=[]
+    if stale: L.append(f"⚠️ {mmdd(cal[-1])} 收盘后的 trap 扫描没跑完（UW 数据没齐），下面是 {mmdd(last)} 收盘的状态，没算上 {mmdd(cal[-1])}")
+    for p in new:
+        v,prem=res.get(id(p)) or ((p.get('veto'),p.get('call_prem')) if p.get('veto_checked') else (None,None))
+        L.append(new_line(p,C[p['t']],v,prem,pm.get(p['t'])))
+    for p in held:
+        if id(p) in res: L.append(veto_line(p,*res[id(p)])+f"（{mmdd(p['conf_d'])} 的信号，OI 今天才查到）")
+        L.append(held_line(p,C[p['t']],D,pm.get(p['t'])))
+    for e in wat: L.append(watch_line(e,C[e['t']],D,pm.get(e['t'])))
+    hdr=f"☀️ **trap 开盘前** {mmdd(D)}"
+    msg=(hdr+(f"（按 {mmdd(last)} 收盘）" if last else '')+'\n'+'\n'.join(L) if L else
+         hdr+'：'+(f"按 {mmdd(last)} 收盘，" if last else '')+'没有要开的空单、没平的空单，也没有在等确认的预警')
+    if not dry:
+        for p in todo:
+            if id(p) in res: p['veto'],p['call_prem']=res[id(p)]; p['veto_checked']=D
+        S['morning_posted']=D
+        json.dump(S,open(st_p,'w'),ensure_ascii=False,indent=1)
+        log(dict(d=D,ts=time.time(),morning=[(p['t'],res[id(p)][0] if id(p) in res else None) for p in todo],
+                 new=[p['t'] for p in new],held=[p['t'] for p in held],watch=[e['t'] for e in wat],stale=stale,calls=CALLS[0]))
+    print(msg)
 # ================================================================ UW website version (ZZ 2026-11-30 "follow claw short")
 # Same rule, data from the logged-in UW site (workspace-claw-general/uw_web/uwsite.py = claw-short's uwweb.py: DICloak, else Zoey's Chrome).
 #   GEX/DEX: the site has no per-strike EOD greek exposure (the API /greek-exposure/strike band sum of the backtest), so the daily
@@ -667,5 +760,5 @@ if __name__=='__main__':
     if '--seed' in a: seed()
     elif '--replay' in a: replay()
     elif '--web' in a: morning() if '--morning' in a else run(dry='--dry' in a)   # old website path, kept as fallback
-    elif '--morning' in a: morning_api()
+    elif '--morning' in a: morning_api(dry='--dry' in a)
     else: run_api(dry='--dry' in a)

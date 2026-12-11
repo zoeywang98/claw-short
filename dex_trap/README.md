@@ -7,6 +7,14 @@ ZZ 2026-12-03 在 #key-k：「你把这个job搬到1577932033211236443 的claw s
 - 定时任务：OpenClaw 93ea390e「期权 trap 做空监控（收盘后）」，agent claw-short，cron `20 17-21 * * 1-5` 美东，announce → discord `channel:1577932033211236443`（账号 default = claw-short bot）
   - 每小时试一次：UW 当天 gamma / 暗池数据有六成以上的票齐了才算，跑成功后当天其余几次输出 NO_REPLY
 - 开盘前否决检查：OpenClaw 6d7eb10c「期权 trap 开盘前否决检查」，cron `*/15 6-9 * * 1-5` 美东（09:25 以后不跑），`--morning`，同一个频道
+  - **每个交易日早上都发一条（ZZ 2026-12-10 在本频道：「trap以后盘前也说」）**。以前只有前一晚出了 🔻 才发（12-09、12-10 WMT 拿着也没发）。现在 06:45 那次发（UW ~06:45 公布前一天的 OI），一天一条（state 里记 `morning_posted`），内容：
+    - 前一晚的 🔻：⛔ / ✅ 和以前一样，后面加收盘价、盘前价在暗池 core 上方还是下方
+    - 没平的空单：第几天、进场价、昨收浮盈亏、盘前价，今天什么情况平（按 `run_api()` 的出场：期权主导 = 收盘低于进场价就平、第 5 天收盘平；非期权主导 = 止盈价挂单 / 没止盈价就前 5 天赚了就走，收盘高过 21 天暗池重心次日开盘平，最多 10 天）。前一天收盘已经高过 21 天重心的，直接写「今天开盘平（止损）」——收盘后那次要等开盘以后才记这笔平仓，早上先说
+    - 还在 3 天确认期里的 ⚠️ 预警：今天收盘跌破多少就确认、是第几天
+    - 都没有：一行「没有要开的空单、没平的空单，也没有在等确认的预警」
+    - 盘前价只作参考（UW `ohlc/5m` 最后一根 pr），规则照旧按收盘判。前一晚扫描没跑完会在第一行写出来
+    - 🔻 的 OI 到 09:10 还没出：照发，那只写「⏳ 没查成，明早补查」。SPY 没有盘前成交 = 休市，不发
+    - 试跑：`DEX_TRAP_DATE=YYYY-MM-DD python3 dex_trap_monitor.py --morning --dry`（不看钟点、不改 state）
 - 旧任务（claw-general，发 #key-k，12-03 停了）：1b75b1d5、53fbed39
 - git：claw-short 每天自动提交并推到 GitHub；`cache/`、`cache_site/`、`cache_iv/`（约 190 MB）写进了 `.gitignore`，只提交代码、README、names.json、state、tests
 - 网页后备（`--web`）还是用 `workspace-claw-general/uw_web/uwsite.py`（claw-short 自己的 `uwsf/uwweb.py` 12-02 起 SITE_DISABLED）
