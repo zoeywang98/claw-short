@@ -1,0 +1,50 @@
+[sqlite/transaction] slow SQLite coordinator lock wait async=false database=/Users/yuwang/.openclaw/state/openclaw.sqlite elapsedMs=1698.4579159999994 isMainThread=true operation="dispatch outbound-prepared-v1 delivery platform send" pid=30978 threadId=0 thresholdMs=100
+[session-sqlite] SQLite reclamation Worker failed pid=31032 threadId=0 isMainThread=true reclamationKind=maintenance-plan workerThreadId=5 elapsedMs=457 outcome=rejected exitCode=1 error="SQLite session reclamation database owner is no longer current" errorFrame="at SqliteReclamationWorker.assertCurrent (file:///Users/yuwang/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/session-accessor.sqlite-reclamation-worker-CLuHKRTt.mjs:157:44)"
+[sqlite/transaction] slow SQLite coordinator lock wait async=false database=/Users/yuwang/.openclaw/state/openclaw.sqlite elapsedMs=124.88766600000235 isMainThread=true operation="mutate owned outbound-prepared-v1 delivery platform send" pid=30978 threadId=0 thresholdMs=100
+[session-sqlite] SQLite reclamation Worker failed pid=30978 threadId=0 isMainThread=true reclamationKind=maintenance-plan workerThreadId=5 elapsedMs=352 outcome=rejected exitCode=1 error="SQLite session reclamation database owner is no longer current" errorFrame="at SqliteReclamationWorker.assertCurrent (file:///Users/yuwang/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/session-accessor.sqlite-reclamation-worker-CLuHKRTt.mjs:157:44)"
+== LITE
+**LITE 盘中重跑** · 09:30 ET · 起因：09:30 站上 610.486（站回开仓日2D重心，规则失效）
+**LITE 综合结构：偏多，但进入第一压力观察区**
+**结论**：✅ 持有 · 12-04 规则 2、4 · 失效 610 · 12-16 收盘 618 · 2D 重心 594 · 财报 02-02 · 覆盖 7/7 · ⚠ short-volume = T-1 · ⚠ 盘中已站回失效位，按收盘定
+**失效位**：站回610（12-04 开仓日 2D 重心）规则失效
+（熔断 / 板块数据沿用 2026-12-15；完整报告 logs/2026-12-16_0930/LITE.reply.json）
+
+== VTRS
+**VTRS 盘中重跑** · 09:30 ET · 起因：09:30 跌破 19（跌破2D重心，重评）
+**VTRS 综合结构：中性，方向待确认**
+**结论**：✅ 做空 · 规则 3、4 · 浅 · 12-16 收盘 18.77 · 2D 重心 18.99 · 财报 02-25 · 覆盖 7/7 · ⚠ short-volume = T-1
+**失效位**：站回18.99（2D 重心）规则失效；收复19.00（1W 重心）空头作废
+（熔断 / 板块数据沿用 2026-12-15；完整报告 logs/2026-12-16_0930/VTRS.reply.json）
+
+[session-sqlite] SQLite reclamation Worker failed pid=44308 threadId=0 isMainThread=true reclamationKind=maintenance-plan workerThreadId=5 elapsedMs=392 outcome=rejected exitCode=1 error="SQLite session reclamation database owner is no longer current" errorFrame="at SqliteReclamationWorker.assertCurrent (file:///Users/yuwang/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/session-accessor.sqlite-reclamation-worker-CLuHKRTt.mjs:157:44)"
+== DDOG
+**DDOG 盘中重跑** · 09:35 ET · 起因：09:35 站上 189.762（站回失效位，看收盘结束持有）
+**DDOG 综合结构：中性，方向待确认**
+**结论**：✅ 持有 · 12-04 规则 3、4 · 失效 190 · 12-16 收盘 192 · 2D 重心 185 · 财报 02-09 · 覆盖 7/7 · ⚠ 盘中已站回失效位，按收盘定
+**失效位**：站回190（12-04 开仓日 2D 重心）规则失效
+（熔断 / 板块数据沿用 2026-12-16_0930；完整报告 logs/2026-12-16_0935/DDOG.reply.json）
+
+[session-sqlite] SQLite reclamation Worker failed pid=57944 threadId=0 isMainThread=true reclamationKind=maintenance-plan workerThreadId=5 elapsedMs=405 outcome=rejected exitCode=1 error="SQLite session reclamation database owner is no longer current" errorFrame="at SqliteReclamationWorker.assertCurrent (file:///Users/yuwang/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/session-accessor.sqlite-reclamation-worker-CLuHKRTt.mjs:157:44)"
+== VKTX
+**VKTX 盘中重跑** · 09:40 ET · 起因：09:40 跌破 39.8098（跌破2D重心，重评）
+**VKTX 综合结构：偏多，但进入第一压力观察区**
+**结论**：⚪ 不做空 · 12-16 收盘 39.84 · 2D 重心 39.80 · 财报 02-10 · 覆盖 7/7 · 原因：没跌破 2D 重心 · ⚠ short-volume = T-1
+**失效位**：跌破39.80（2D 重心）重评
+（熔断 / 板块数据沿用 2026-12-16_0935；完整报告 logs/2026-12-16_0940/VKTX.reply.json）
+
+[session-sqlite] SQLite reclamation Worker failed pid=71329 threadId=0 isMainThread=true reclamationKind=maintenance-plan workerThreadId=5 elapsedMs=433 outcome=rejected exitCode=1 error="SQLite session reclamation database owner is no longer current" errorFrame="at SqliteReclamationWorker.assertCurrent (file:///Users/yuwang/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/session-accessor.sqlite-reclamation-worker-CLuHKRTt.mjs:157:44)"
+== SLV
+**SLV 盘中重跑** · 09:45 ET · 起因：09:45 跌破 37.877（跌破2D重心，重评）
+**SLV 综合结构：中性，区间震荡**
+**结论**：✅ 做空 · 规则 4 · 浅 · 12-16 收盘 37.98 · 2D 重心 38.09 · 财报 未查 · 覆盖 7/7 · ⚠ short-volume = T-1
+**失效位**：站回38.09（2D 重心）规则失效；收复38.59（1W 重心）空头作废
+（熔断 / 板块数据沿用 2026-12-16_0940；完整报告 logs/2026-12-16_0945/SLV.reply.json）
+
+[session-sqlite] SQLite reclamation Worker failed pid=65761 threadId=0 isMainThread=true reclamationKind=maintenance-plan workerThreadId=5 elapsedMs=381 outcome=rejected exitCode=1 error="SQLite session reclamation database owner is no longer current" errorFrame="at SqliteReclamationWorker.assertCurrent (file:///Users/yuwang/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/session-accessor.sqlite-reclamation-worker-CLuHKRTt.mjs:157:44)"
+== NVT
+**NVT 盘中重跑** · 12:15 ET · 起因：12:15 站上 114.878（站回失效位，规则失效）
+**NVT 综合结构：中性，方向待确认**
+**结论**：✅ 持有 · 12-04 规则 4 · 失效 114.9 · 12-16 收盘 114.8 · 2D 重心 111 · 财报 02-05 · 覆盖 6/7 · ⚠ short-volume = T-1 · ❌ menthorq（GEX/DEX 用 UW）
+**失效位**：站回115（12-04 开仓日 2D 重心）规则失效
+（熔断 / 板块数据沿用 2026-12-16_0945；完整报告 logs/2026-12-16_1215/NVT.reply.json）
+
